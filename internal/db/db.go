@@ -1,0 +1,861 @@
+// Package db: SQLite storage — shipments, per-shipment events (audit
+// trail), scan-history tracking events, and mailbox sync state.
+//
+// Pure-Go SQLite driver (modernc.org/sqlite, no cgo). One writer at a
+// time: the app runs a single Deployment with a Recreate strategy.
+package db
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+
+	"github.com/rajkumaar23/takuhai/internal/carriers"
+)
+
+// statusOrder is the forward-only status ladder; a shipment never
+// regresses down it.
+var statusOrder = map[string]int{
+	"shipped": 1, "in_transit": 2, "out_for_delivery": 3, "delivered": 4,
+}
+
+const archived = "archived"
+
+var wsRe = regexp.MustCompile(`\s+`)
+
+// Shipment is one tracked delivery (column-exact with the API contract).
+type Shipment struct {
+	ID               int64   `json:"id"`
+	Carrier          string  `json:"carrier"`
+	CarrierLabel     string  `json:"carrier_label"`
+	TrackingNumber   *string `json:"tracking_number"`
+	Status           string  `json:"status"`
+	OrderRef         *string `json:"order_ref"`
+	ItemSummary      *string `json:"item_summary"`
+	ETA              *string `json:"eta"`
+	ShippedAt        *string `json:"shipped_at"`
+	DeliveredAt      *string `json:"delivered_at"`
+	ArchivedAt       *string `json:"archived_at"`
+	PreArchiveStatus *string `json:"pre_archive_status"`
+	FirstSeenAt      string  `json:"first_seen_at"`
+	LastEmailAt      *string `json:"last_email_at"`
+	LastMessageID    *string `json:"last_message_id"`
+	EmailCount       int     `json:"email_count"`
+	Manual           int     `json:"manual"`
+	LastCheckedAt    *string `json:"last_checked_at"`
+	TrackingDetail   *string `json:"tracking_detail"`
+}
+
+// TrackingEvent is one scan-history row.
+type TrackingEvent struct {
+	At          *string `json:"at"`
+	Stage       *string `json:"stage"`
+	Description *string `json:"description"`
+	Location    *string `json:"location"`
+	Source      *string `json:"source"`
+}
+
+// TrackingEventIn is an event offered for insertion (parser output).
+type TrackingEventIn struct {
+	At          string
+	Stage       string
+	Description string
+	Location    string
+	Source      string
+	Raw         string
+}
+
+// Fact is a parsed shipping email awaiting upsert.
+type Fact struct {
+	MessageID      string
+	Sender         string
+	Carrier        string
+	CarrierLabel   string
+	TrackingNumber string
+	Status         string // "" when unknown
+	OrderRef       string
+	ItemSummary    string
+	ETA            string
+	EmailDate      string // ISO or ""
+	Subject        string
+}
+
+// TrackResult is one provider's answer for a shipment.
+type TrackResult struct {
+	Status string
+	Detail string
+	Events []TrackingEventIn
+}
+
+// DB wraps the SQLite handle.
+type DB struct{ sql *sql.DB }
+
+// UTCNowISO returns the current UTC time as ...Z ISO-8601.
+func UTCNowISO() string {
+	return time.Now().UTC().Format("2006-01-02T15:04:05Z")
+}
+
+// Open connects (creating the schema if needed) and primes pragmas.
+func Open(path string) (*DB, error) {
+	sqlDB, err := sql.Open("sqlite", path)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	sqlDB.SetMaxOpenConns(1) // single writer; SQLite serializes anyway
+	for _, pragma := range []string{
+		"PRAGMA journal_mode=WAL",
+		"PRAGMA busy_timeout=5000",
+		"PRAGMA foreign_keys=ON",
+	} {
+		if _, err := sqlDB.Exec(pragma); err != nil {
+			sqlDB.Close()
+			return nil, fmt.Errorf("%s: %w", pragma, err)
+		}
+	}
+	d := &DB{sql: sqlDB}
+	if err := d.init(); err != nil {
+		sqlDB.Close()
+		return nil, err
+	}
+	return d, nil
+}
+
+// Close releases the handle.
+func (d *DB) Close() error { return d.sql.Close() }
+
+const schema = `
+CREATE TABLE IF NOT EXISTS shipments (
+    id INTEGER PRIMARY KEY,
+    carrier TEXT NOT NULL,
+    carrier_label TEXT NOT NULL DEFAULT '',
+    tracking_number TEXT,
+    status TEXT NOT NULL DEFAULT 'shipped',
+    order_ref TEXT,
+    item_summary TEXT,
+    eta TEXT,
+    shipped_at TEXT,
+    delivered_at TEXT,
+    archived_at TEXT,
+    pre_archive_status TEXT,
+    first_seen_at TEXT NOT NULL,
+    last_email_at TEXT,
+    last_message_id TEXT,
+    email_count INTEGER NOT NULL DEFAULT 1,
+    manual INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_shipments_tn
+    ON shipments(carrier, tracking_number) WHERE tracking_number IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_shipments_status ON shipments(status);
+
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY,
+    shipment_id INTEGER NOT NULL REFERENCES shipments(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    detail TEXT,
+    at TEXT NOT NULL,
+    message_id TEXT
+);
+
+CREATE TABLE IF NOT EXISTS tracking_events (
+    id INTEGER PRIMARY KEY,
+    shipment_id INTEGER NOT NULL REFERENCES shipments(id) ON DELETE CASCADE,
+    at TEXT,
+    stage TEXT,
+    description TEXT,
+    location TEXT,
+    source TEXT,
+    raw TEXT,
+    UNIQUE(shipment_id, at, description)
+);
+CREATE INDEX IF NOT EXISTS idx_tracking_events_shipment
+    ON tracking_events(shipment_id, at DESC);
+
+CREATE TABLE IF NOT EXISTS sync_state (
+    account TEXT PRIMARY KEY,
+    last_sync_date TEXT,
+    last_poll_at TEXT,
+    last_poll_error TEXT,
+    emails_scanned INTEGER NOT NULL DEFAULT 0,
+    shipments_found INTEGER NOT NULL DEFAULT 0
+);
+`
+
+func (d *DB) init() error {
+	if _, err := d.sql.Exec(schema); err != nil {
+		return fmt.Errorf("schema: %w", err)
+	}
+	// Idempotent migrations for columns added after the first release.
+	for _, col := range []string{"last_checked_at TEXT", "tracking_detail TEXT"} {
+		_, _ = d.sql.Exec("ALTER TABLE shipments ADD COLUMN " + col) // ignore if present
+	}
+	return nil
+}
+
+func nullIfEmpty(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
+}
+
+func strPtr(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}
+
+// RecordTrackingEvents inserts carrier/email history events (deduped by
+// shipment+at+description). Returns the insert count.
+func (d *DB) RecordTrackingEvents(shipmentID int64, events []TrackingEventIn, source string) int {
+	inserted := 0
+	for _, ev := range events {
+		at := strings.TrimSpace(ev.At)
+		desc := strings.TrimSpace(ev.Description)
+		if at == "" && desc == "" {
+			continue
+		}
+		src := ev.Source
+		if src == "" {
+			src = source
+		}
+		res, err := d.sql.Exec(`INSERT OR IGNORE INTO tracking_events
+		   (shipment_id, at, stage, description, location, source, raw)
+		   VALUES (?,?,?,?,?,?,?)`,
+			shipmentID, nullIfEmpty(at), nullIfEmpty(ev.Stage), nullIfEmpty(desc),
+			nullIfEmpty(ev.Location), nullIfEmpty(src), nullIfEmpty(ev.Raw))
+		if err != nil {
+			continue // dedupe/constraint noise — skip the row
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			inserted += int(n)
+		}
+	}
+	if inserted > 0 {
+		_ = d.commit()
+	}
+	return inserted
+}
+
+// ListTrackingEvents returns a shipment's scan history, newest first.
+func (d *DB) ListTrackingEvents(shipmentID int64) ([]TrackingEvent, error) {
+	rows, err := d.sql.Query(`SELECT at, stage, description, location, source
+	   FROM tracking_events WHERE shipment_id = ? ORDER BY at DESC, id DESC`, shipmentID)
+	if err != nil {
+		return nil, fmt.Errorf("list tracking events: %w", err)
+	}
+	defer rows.Close()
+	var out []TrackingEvent
+	for rows.Next() {
+		var e TrackingEvent
+		if err := rows.Scan(&e.At, &e.Stage, &e.Description, &e.Location, &e.Source); err != nil {
+			return nil, fmt.Errorf("scan tracking event: %w", err)
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// ApplyTracking applies one provider result with the forward-only ladder.
+// Always stamps last_checked_at; updates status only when further up the
+// ladder. A delivered result sets delivered_at (starting the archive
+// countdown). Returns true when the status changed.
+func (d *DB) ApplyTracking(shipmentID int64, result TrackResult, currentStatus string) (bool, error) {
+	now := UTCNowISO()
+	detail := nullIfEmpty(strings.TrimSpace(result.Detail))
+	status := result.Status
+	changed := false
+	if rank, ok := statusOrder[status]; ok && rank > statusOrder[currentStatus] {
+		if status == "delivered" {
+			_, err := d.sql.Exec(`UPDATE shipments
+			   SET status = ?, delivered_at = COALESCE(delivered_at, ?),
+			       archived_at = NULL, tracking_detail = COALESCE(?, tracking_detail),
+			       last_checked_at = ?
+			   WHERE id = ?`, status, now, detail, now, shipmentID)
+			if err != nil {
+				return false, fmt.Errorf("apply delivered: %w", err)
+			}
+		} else {
+			_, err := d.sql.Exec(`UPDATE shipments
+			   SET status = ?, tracking_detail = COALESCE(?, tracking_detail),
+			       last_checked_at = ?
+			   WHERE id = ?`, status, detail, now, shipmentID)
+			if err != nil {
+				return false, fmt.Errorf("apply status: %w", err)
+			}
+		}
+		detailTxt := fmt.Sprintf("%s->%s", currentStatus, status)
+		if detail != nil {
+			detailTxt += fmt.Sprintf(" (%s)", *detail)
+		}
+		if _, err := d.sql.Exec(`INSERT INTO events (shipment_id, kind, detail, at)
+		   VALUES (?,?,?,?)`, shipmentID, "tracking", detailTxt, now); err != nil {
+			return false, fmt.Errorf("event insert: %w", err)
+		}
+		changed = true
+	} else {
+		_, err := d.sql.Exec(`UPDATE shipments
+		   SET tracking_detail = COALESCE(?, tracking_detail), last_checked_at = ?
+		   WHERE id = ?`, detail, now, shipmentID)
+		if err != nil {
+			return false, fmt.Errorf("touch detail: %w", err)
+		}
+	}
+	if err := d.commit(); err != nil {
+		return changed, err
+	}
+	if len(result.Events) > 0 {
+		d.RecordTrackingEvents(shipmentID, result.Events, "carrier")
+	}
+	return changed, nil
+}
+
+func (d *DB) commit() error {
+	// database/sql autocommits single statements; kept for call-site parity.
+	return nil
+}
+
+func (d *DB) recordEmailEvent(shipmentID int64, f Fact) {
+	desc := f.Subject
+	if desc == "" {
+		desc = f.Status
+	}
+	if desc == "" {
+		desc = "shipping update"
+	}
+	d.RecordTrackingEvents(shipmentID, []TrackingEventIn{{
+		At: f.EmailDate, Description: truncate("Email: "+desc, 200), Source: "email",
+	}}, "email")
+}
+
+func truncate(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n])
+}
+
+// RecordEmail upserts a parsed shipping email. Matching: same Message-ID
+// (re-delivered identical email), else same tracking number. Status moves
+// up the ladder only. Returns (shipmentID, created).
+func (d *DB) RecordEmail(f Fact) (int64, bool, error) {
+	now := UTCNowISO()
+	msgID := nullIfEmpty(strings.TrimSpace(f.MessageID))
+	carrier := f.Carrier
+	if carrier == "" {
+		carrier = "unknown"
+	}
+	label := f.CarrierLabel
+	if label == "" {
+		label = titleCase(carrier)
+	}
+	tn := nullIfEmpty(strings.TrimSpace(f.TrackingNumber))
+	status := f.Status
+	emailDate := nullIfEmpty(f.EmailDate)
+
+	// Match existing row: message-id first, then tracking number.
+	var existing *Shipment
+	if msgID != nil {
+		var err error
+		existing, err = d.findShipment(`SELECT * FROM shipments WHERE last_message_id = ?`, *msgID)
+		if err != nil {
+			return 0, false, err
+		}
+	}
+	if existing == nil && tn != nil {
+		var err error
+		existing, err = d.findShipment(`SELECT * FROM shipments WHERE tracking_number = ?`, *tn)
+		if err != nil {
+			return 0, false, err
+		}
+	}
+
+	if existing == nil {
+		st := status
+		if _, ok := statusOrder[st]; !ok {
+			st = "shipped"
+		}
+		var shippedAt, deliveredAt *string
+		if st == "delivered" {
+			deliveredAt = emailDate
+		} else {
+			shippedAt = emailDate
+		}
+		res, err := d.sql.Exec(`INSERT INTO shipments
+		   (carrier, carrier_label, tracking_number, status, order_ref,
+		    item_summary, eta, shipped_at, delivered_at, first_seen_at,
+		    last_email_at, last_message_id, email_count)
+		   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,1)`,
+			carrier, label, tn, st, nullIfEmpty(f.OrderRef), nullIfEmpty(f.ItemSummary),
+			nullIfEmpty(f.ETA), shippedAt, deliveredAt, now, emailDate, msgID)
+		if err != nil {
+			return 0, false, fmt.Errorf("insert shipment: %w", err)
+		}
+		sid, _ := res.LastInsertId()
+		if _, err := d.sql.Exec(`INSERT INTO events (shipment_id, kind, detail, at, message_id)
+		   VALUES (?,?,?,?,?)`, sid, "created", st, now, msgID); err != nil {
+			return 0, false, fmt.Errorf("created event: %w", err)
+		}
+		d.recordEmailEvent(sid, f)
+		return sid, true, nil
+	}
+
+	sid := existing.ID
+	var updates []string
+	var params []any
+	// Upgrade a placeholder carrier once the email reveals the real one.
+	if (existing.Carrier == "" || existing.Carrier == "unknown") &&
+		carrier != "" && carrier != "unknown" {
+		updates = append(updates, "carrier = ?", "carrier_label = ?")
+		params = append(params, carrier, label)
+	}
+	// Forward-only status progression.
+	if _, ok := statusOrder[status]; ok {
+		curRank := statusOrder[existing.Status]
+		if statusOrder[status] > curRank {
+			updates = append(updates, "status = ?")
+			params = append(params, status)
+			if status == "delivered" {
+				updates = append(updates, "delivered_at = ?", "archived_at = ?")
+				params = append(params, emailDateOr(emailDate, now), nil)
+			}
+			if status == "shipped" || status == "in_transit" || status == "out_for_delivery" {
+				updates = append(updates, "shipped_at = COALESCE(shipped_at, ?)")
+				params = append(params, emailDate)
+			}
+		}
+	}
+	// Fill fields learned later but never blank known values.
+	for _, col := range []string{"order_ref", "item_summary", "eta"} {
+		val := map[string]string{"order_ref": f.OrderRef, "item_summary": f.ItemSummary, "eta": f.ETA}[col]
+		cur := map[string]*string{"order_ref": existing.OrderRef, "item_summary": existing.ItemSummary, "eta": existing.ETA}[col]
+		if val != "" && (cur == nil || *cur == "") {
+			updates = append(updates, col+" = ?")
+			params = append(params, val)
+		}
+	}
+	if emailDate != nil && (existing.LastEmailAt == nil || *emailDate > *existing.LastEmailAt) {
+		updates = append(updates, "last_email_at = ?")
+		params = append(params, emailDate)
+	}
+	updates = append(updates, "email_count = email_count + 1")
+	if msgID != nil {
+		updates = append(updates, "last_message_id = ?")
+		params = append(params, msgID)
+	}
+	params = append(params, sid)
+	if _, err := d.sql.Exec("UPDATE shipments SET "+strings.Join(updates, ", ")+
+		" WHERE id = ?", params...); err != nil {
+		return 0, false, fmt.Errorf("update shipment: %w", err)
+	}
+	kind, detail := "seen", "seen"
+	if _, ok := statusOrder[status]; ok {
+		kind = "status"
+		detail = fmt.Sprintf("%s->%s", existing.Status, status)
+	}
+	if _, err := d.sql.Exec(`INSERT INTO events (shipment_id, kind, detail, at, message_id)
+	   VALUES (?,?,?,?,?)`, sid, kind, detail, now, msgID); err != nil {
+		return 0, false, fmt.Errorf("seen event: %w", err)
+	}
+	d.recordEmailEvent(sid, f)
+	return sid, false, nil
+}
+
+func emailDateOr(emailDate *string, fallback string) any {
+	if emailDate != nil {
+		return *emailDate
+	}
+	return fallback
+}
+
+func (d *DB) findShipment(query string, args ...any) (*Shipment, error) {
+	rows, err := d.sql.Query(query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("find shipment: %w", err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		return nil, rows.Err()
+	}
+	var s Shipment
+	err = rows.Scan(&s.ID, &s.Carrier, &s.CarrierLabel, &s.TrackingNumber, &s.Status,
+		&s.OrderRef, &s.ItemSummary, &s.ETA, &s.ShippedAt, &s.DeliveredAt,
+		&s.ArchivedAt, &s.PreArchiveStatus, &s.FirstSeenAt, &s.LastEmailAt,
+		&s.LastMessageID, &s.EmailCount, &s.Manual, &s.LastCheckedAt, &s.TrackingDetail)
+	if err != nil {
+		return nil, fmt.Errorf("scan shipment: %w", err)
+	}
+	return &s, nil
+}
+
+// DeleteShipment hard-deletes a shipment (events cascade via FK).
+func (d *DB) DeleteShipment(shipmentID int64) (bool, error) {
+	res, err := d.sql.Exec("DELETE FROM shipments WHERE id = ?", shipmentID)
+	if err != nil {
+		return false, fmt.Errorf("delete shipment: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// AddShipmentManual adds a tracking number by hand. Returns (id, nil) or
+// (0, errorMessage). Duplicate guard: the same tracking number is rejected
+// regardless of carrier (the email pipeline upgrades the label later).
+func (d *DB) AddShipmentManual(carrier, trackingNumber string,
+	orderRef, itemSummary, eta string) (int64, string, error) {
+	tn := wsRe.ReplaceAllString(strings.TrimSpace(trackingNumber), "")
+	if tn == "" {
+		return 0, "Tracking number is required.", nil
+	}
+	if len(tn) > 64 {
+		return 0, "Tracking number looks too long.", nil
+	}
+	carrier = strings.ToLower(strings.TrimSpace(carrier))
+	if carrier == "" {
+		carrier = "unknown"
+	}
+	label := titleCase(carrier)
+	for _, c := range carriers.All {
+		if c.Name == carrier {
+			label = c.Label
+			break
+		}
+	}
+	var dupID int64
+	var dupCarrier, dupStatus string
+	err := d.sql.QueryRow("SELECT id, carrier, status FROM shipments WHERE tracking_number = ?", tn).
+		Scan(&dupID, &dupCarrier, &dupStatus)
+	if err == nil {
+		return 0, fmt.Sprintf("Already tracking %s %s (#%d, %s).", dupCarrier, tn, dupID, dupStatus), nil
+	}
+	if err != sql.ErrNoRows {
+		return 0, "", fmt.Errorf("dup check: %w", err)
+	}
+	now := UTCNowISO()
+	res, err := d.sql.Exec(`INSERT INTO shipments
+	   (carrier, carrier_label, tracking_number, status, order_ref,
+	    item_summary, eta, shipped_at, first_seen_at)
+	   VALUES (?,?,?,?,?,?,?,?,?)`,
+		carrier, label, tn, "shipped", nullIfEmpty(orderRef), nullIfEmpty(itemSummary),
+		nullIfEmpty(eta), now, now)
+	if err != nil {
+		return 0, "", fmt.Errorf("manual insert: %w", err)
+	}
+	sid, _ := res.LastInsertId()
+	if _, err := d.sql.Exec(`INSERT INTO events (shipment_id, kind, detail, at)
+	   VALUES (?,?,?,?)`, sid, "manual", "added manually", now); err != nil {
+		return 0, "", fmt.Errorf("manual event: %w", err)
+	}
+	return sid, "", nil
+}
+
+// ArchiveDue soft-archives (deletes) deliveries older than hours. Returns
+// the archived count.
+func (d *DB) ArchiveDue(hours int) (int, error) {
+	cutoff := time.Now().UTC().Add(-time.Duration(hours) * time.Hour).
+		Format("2006-01-02T15:04:05Z")
+	res, err := d.sql.Exec(`UPDATE shipments
+	   SET status = ?, archived_at = ?, pre_archive_status = status
+	   WHERE status = 'delivered'
+	     AND delivered_at IS NOT NULL AND delivered_at < ?`,
+		archived, UTCNowISO(), cutoff)
+	if err != nil {
+		return 0, fmt.Errorf("archive sweep: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
+}
+
+// Restore un-archives a shipment: back to its pre-archive status
+// (default "delivered").
+func (d *DB) Restore(shipmentID int64) (bool, error) {
+	var status string
+	var preArchive *string
+	err := d.sql.QueryRow(`SELECT status, pre_archive_status FROM shipments WHERE id = ?`,
+		shipmentID).Scan(&status, &preArchive)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("restore lookup: %w", err)
+	}
+	if status != archived {
+		return false, nil
+	}
+	target := "delivered"
+	if preArchive != nil && *preArchive != "" {
+		if _, ok := statusOrder[*preArchive]; ok {
+			target = *preArchive
+		}
+	}
+	if _, err := d.sql.Exec(`UPDATE shipments
+	   SET status = ?, archived_at = NULL, pre_archive_status = NULL
+	   WHERE id = ?`, target, shipmentID); err != nil {
+		return false, fmt.Errorf("restore update: %w", err)
+	}
+	if _, err := d.sql.Exec(`INSERT INTO events (shipment_id, kind, detail, at)
+	   VALUES (?,?,?,?)`, shipmentID, "manual", "restored to "+target, UTCNowISO()); err != nil {
+		return false, fmt.Errorf("restore event: %w", err)
+	}
+	return true, nil
+}
+
+// ListShipments returns active (soonest ETA first), then delivered and
+// archived (newest first) — each shipment exactly once.
+func (d *DB) ListShipments() ([]Shipment, error) {
+	rows, err := d.sql.Query("SELECT * FROM shipments")
+	if err != nil {
+		return nil, fmt.Errorf("list shipments: %w", err)
+	}
+	defer rows.Close()
+	var all []Shipment
+	for rows.Next() {
+		var s Shipment
+		if err := rows.Scan(&s.ID, &s.Carrier, &s.CarrierLabel, &s.TrackingNumber, &s.Status,
+			&s.OrderRef, &s.ItemSummary, &s.ETA, &s.ShippedAt, &s.DeliveredAt,
+			&s.ArchivedAt, &s.PreArchiveStatus, &s.FirstSeenAt, &s.LastEmailAt,
+			&s.LastMessageID, &s.EmailCount, &s.Manual, &s.LastCheckedAt, &s.TrackingDetail); err != nil {
+			return nil, fmt.Errorf("scan shipment: %w", err)
+		}
+		all = append(all, s)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	active := make([]Shipment, 0)
+	delivered := make([]Shipment, 0)
+	arch := make([]Shipment, 0)
+	for _, s := range all {
+		switch s.Status {
+		case "shipped", "in_transit", "out_for_delivery":
+			active = append(active, s)
+		case "delivered":
+			delivered = append(delivered, s)
+		case archived:
+			arch = append(arch, s)
+		}
+	}
+	sort.Slice(active, func(i, j int) bool {
+		return firstNonEmpty(active[i].ETA, active[i].ShippedAt, active[i].FirstSeenAt) <
+			firstNonEmpty(active[j].ETA, active[j].ShippedAt, active[j].FirstSeenAt)
+	})
+	sort.Slice(delivered, func(i, j int) bool {
+		return strPtr(delivered[i].DeliveredAt) > strPtr(delivered[j].DeliveredAt)
+	})
+	sort.Slice(arch, func(i, j int) bool {
+		return strPtr(arch[i].ArchivedAt) > strPtr(arch[j].ArchivedAt)
+	})
+	return append(append(active, delivered...), arch...), nil
+}
+
+func firstNonEmpty(a, b *string, c string) string {
+	if a != nil && *a != "" {
+		return *a
+	}
+	if b != nil && *b != "" {
+		return *b
+	}
+	if c != "" {
+		return c
+	}
+	return "9999"
+}
+
+// SyncState is the mailbox sync bookkeeping row.
+type SyncState struct {
+	Account        string  `json:"account"`
+	LastSyncDate   *string `json:"last_sync_date"`
+	LastPollAt     *string `json:"last_poll_at"`
+	LastPollError  *string `json:"last_poll_error"`
+	EmailsScanned  int     `json:"emails_scanned"`
+	ShipmentsFound int     `json:"shipments_found"`
+}
+
+// GetSyncState returns the sync row (zero value when absent).
+func (d *DB) GetSyncState(account string) (SyncState, error) {
+	var s SyncState
+	s.Account = account
+	err := d.sql.QueryRow("SELECT * FROM sync_state WHERE account = ?", account).
+		Scan(&s.Account, &s.LastSyncDate, &s.LastPollAt, &s.LastPollError,
+			&s.EmailsScanned, &s.ShipmentsFound)
+	if err == sql.ErrNoRows {
+		return s, nil
+	}
+	return s, err
+}
+
+var syncColumns = map[string]bool{
+	"last_sync_date": true, "last_poll_at": true, "last_poll_error": true,
+	"emails_scanned": true, "shipments_found": true,
+}
+
+// SetSyncState upserts the given fields for an account.
+func (d *DB) SetSyncState(account string, fields map[string]any) error {
+	var keys []string
+	for k := range fields {
+		if !syncColumns[k] {
+			return fmt.Errorf("unknown sync field %q", k)
+		}
+		keys = append(keys, k)
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	sort.Strings(keys) // stable SQL
+	var exists bool
+	_ = d.sql.QueryRow("SELECT 1 FROM sync_state WHERE account = ?", account).Scan(&exists)
+	if exists {
+		sets := make([]string, len(keys))
+		for i, k := range keys {
+			sets[i] = k + " = ?"
+		}
+		args := make([]any, 0, len(keys)+1)
+		for _, k := range keys {
+			args = append(args, fields[k])
+		}
+		args = append(args, account)
+		_, err := d.sql.Exec("UPDATE sync_state SET "+strings.Join(sets, ", ")+
+			" WHERE account = ?", args...)
+		return err
+	}
+	cols := append([]string{"account"}, keys...)
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(cols)), ",")
+	args := []any{account}
+	for _, k := range keys {
+		args = append(args, fields[k])
+	}
+	_, err := d.sql.Exec("INSERT INTO sync_state ("+strings.Join(cols, ", ")+
+		") VALUES ("+placeholders+")", args...)
+	return err
+}
+
+// BumpScanCounts atomically adds to the per-account scan counters.
+func (d *DB) BumpScanCounts(account string, scanned, found int) error {
+	_, err := d.sql.Exec(`INSERT INTO sync_state (account, emails_scanned, shipments_found)
+	   VALUES (?,?,?)
+	   ON CONFLICT(account) DO UPDATE SET
+	     emails_scanned = emails_scanned + excluded.emails_scanned,
+	     shipments_found = shipments_found + excluded.shipments_found`,
+		account, scanned, found)
+	return err
+}
+
+func titleCase(s string) string {
+	if s == "" {
+		return s
+	}
+	return strings.ToUpper(s[:1]) + s[1:]
+}
+
+// TrackingCandidate is a shipment eligible for a tracking pass.
+type TrackingCandidate struct {
+	ID             int64
+	Carrier        string
+	TrackingNumber string
+	Status         string
+}
+
+// ErrNotFound is returned when a referenced shipment does not exist.
+var ErrNotFound = errors.New("shipment not found")
+
+// EventCounts returns per-shipment tracking-event counts.
+func (d *DB) EventCounts() (map[int64]int, error) {
+	rows, err := d.sql.Query(`SELECT shipment_id, COUNT(*) FROM tracking_events
+	   GROUP BY shipment_id`)
+	if err != nil {
+		return nil, fmt.Errorf("event counts: %w", err)
+	}
+	defer rows.Close()
+	out := map[int64]int{}
+	for rows.Next() {
+		var id int64
+		var n int
+		if err := rows.Scan(&id, &n); err != nil {
+			return nil, fmt.Errorf("scan event count: %w", err)
+		}
+		out[id] = n
+	}
+	return out, rows.Err()
+}
+
+// ArchiveShipment soft-archives one delivery (records its prior status).
+func (d *DB) ArchiveShipment(shipmentID int64) (bool, error) {
+	res, err := d.sql.Exec(`UPDATE shipments
+	   SET status = 'archived', archived_at = ?, pre_archive_status = status
+	   WHERE id = ? AND status != 'archived'`, UTCNowISO(), shipmentID)
+	if err != nil {
+		return false, fmt.Errorf("archive: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// InjectEvents records manual/corrective history events and optionally
+// updates the shipment status. 'delivered' stamps delivered_at if unset.
+// Returns the insert count and whether the shipment existed.
+func (d *DB) InjectEvents(shipmentID int64, events []TrackingEventIn,
+	source, status, detail string) (int, bool, error) {
+	var one int
+	err := d.sql.QueryRow("SELECT 1 FROM shipments WHERE id = ?", shipmentID).Scan(&one)
+	if err == sql.ErrNoRows {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, fmt.Errorf("shipment lookup: %w", err)
+	}
+	recorded := d.RecordTrackingEvents(shipmentID, events, source)
+	if status != "" {
+		if detail != "" {
+			if _, err := d.sql.Exec("UPDATE shipments SET status = ?, tracking_detail = ? WHERE id = ?", status, detail, shipmentID); err != nil {
+				return recorded, true, fmt.Errorf("status update: %w", err)
+			}
+		} else {
+			if _, err := d.sql.Exec("UPDATE shipments SET status = ? WHERE id = ?",
+				status, shipmentID); err != nil {
+				return recorded, true, fmt.Errorf("status update: %w", err)
+			}
+		}
+		if status == "delivered" {
+			if _, err := d.sql.Exec("UPDATE shipments SET delivered_at = ? WHERE id = ? AND delivered_at IS NULL", UTCNowISO(), shipmentID); err != nil {
+				return recorded, true, fmt.Errorf("delivered stamp: %w", err)
+			}
+		}
+	}
+	return recorded, true, nil
+}
+
+// TrackingCandidates returns shipments eligible for a tracking pass: the
+// active ones, PLUS recently-delivered ones that have no history yet — a
+// one-time backfill while they're still visible before the archive (a
+// delivered shipment's scan log is static, so fetch it once and stop).
+func (d *DB) TrackingCandidates(archiveHours int) ([]TrackingCandidate, error) {
+	cutoff := time.Now().UTC().Add(-time.Duration(archiveHours) * time.Hour).
+		Format("2006-01-02T15:04:05Z")
+	rows, err := d.sql.Query(`SELECT id, carrier, tracking_number, status FROM shipments
+	   WHERE tracking_number IS NOT NULL
+	     AND (status IN ('shipped','in_transit','out_for_delivery')
+	          OR (status = 'delivered' AND delivered_at IS NOT NULL
+	              AND delivered_at > ?
+	              AND id NOT IN (SELECT DISTINCT shipment_id FROM tracking_events)))`,
+		cutoff)
+	if err != nil {
+		return nil, fmt.Errorf("tracking candidates: %w", err)
+	}
+	defer rows.Close()
+	var out []TrackingCandidate
+	for rows.Next() {
+		var c TrackingCandidate
+		if err := rows.Scan(&c.ID, &c.Carrier, &c.TrackingNumber, &c.Status); err != nil {
+			return nil, fmt.Errorf("scan candidate: %w", err)
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}

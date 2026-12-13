@@ -1,0 +1,226 @@
+- button "Skip to Main Content"
+- banner:
+  - paragraph:
+    - text: IEEPA Tariff Refunds
+    - link "Global Alert Modal Link":
+      - /url: "#"
+      - img
+  - button "Find Closest UPS Location"
+  - button "1 Service Alerts"
+  - button "United States - English"
+  - paragraph:
+    - link "Support":
+      - /url: /us/en/support/contact-us
+  - link "Home":
+    - /url: /us/en/home
+  - navigation:
+    - list:
+      - listitem:
+        - button "Shipping"
+      - listitem:
+        - button "Tracking"
+      - listitem:
+        - button "Products & Services"
+      - listitem:
+        - button "The UPS Store"
+  - list:
+    - listitem:
+      - button "Search"
+    - listitem:
+      - button "Log In"
+      - link "Log In":
+        - /url: https://www.ups.com/lasso/login?loc=en_US&returnto=https%3A%2F%2Fwww.ups.com%2Ftrack%3Floc%3Den_US%26Requester%3Dlasso
+      - link "Sign Up":
+        - /url: https://wwwapps.ups.com/doapp/SignUp?loc=en_US&ClientId=13&returnto=https://www.ups.com/us/en/home
+      - heading "Hello there! Create a profile and receive access to:" [level=2]
+      - text: Personalized discounts up to 83% off Tracking notifications Saved addresses for faster shipping
+- main:
+  - main:
+    - heading "Tracking Details" [level=1]
+    - textbox "Tracking No."
+    - text: Tracking No. or Delivery Notice Delivered check_circle 1Z1234567890123456
+    - button "Copy Tracking Number"
+    - alert:
+      - button "toast close"
+      - paragraph: Tracking number copied to clipboard.
+    - text: Wednesday, December 02 Left at the Locker at 8:49 P.M.
+    - img "RFID"
+    - paragraph: "Delivered To:"
+    - paragraph: MADISON, WA US
+    - list "horizontal Progress Steps":
+      - listitem
+      - listitem
+      - listitem
+      - listitem
+      - listitem
+    - list "horizontal Progress Steps":
+      - listitem:
+        - button "Complete Label Created": Label Created
+        - text: completed
+      - listitem:
+        - button "Complete We Have Your Package": We Have Your Package
+        - text: completed
+      - listitem:
+        - button "Complete On the Way": On the Way
+        - text: completed
+      - listitem:
+        - button "Complete Out for Delivery": Out for Delivery
+        - text: completed
+      - listitem:
+        - 'link "Go to Step 5: Delivered"':
+          - /url: ""
+        - button "Delivered"
+        - text: active
+    - button "Show Details keyboard_arrow_down":
+      - strong: Show Details
+      - text: keyboard_arrow_down
+    - button "Proof of Delivery"
+    - button "File a Claim"
+    - paragraph: Stay Safe - Avoid Fraud and Scams
+    - paragraph: Received a text, call, or email that seems suspicious? Don’t respond to it.
+    - button "Tips to Avoid Fraud"
+    - heading "Shipment Details" [level=2]
+    - paragraph:
+      - strong: Delivered To
+    - paragraph: MADISON, WA US
+    - paragraph:
+      - strong: Service
+    - paragraph:
+      - paragraph: UPS Ground
+    - paragraph:
+      - strong: Shipment Category
+    - paragraph: Package
+    - paragraph:
+      - strong: Shipped / Billed On
+    - paragraph: 11/25/2026
+- contentinfo:
+  - list:
+    - listitem:
+      - button "Support" [expanded]
+      - list:
+        - listitem:
+          - link "Help and Support Center":
+            - /url: https://www.ups.com/us/en/support/contact-us
+        - listitem:
+          - link "Tracking Support":
+            - /url: https://www.ups.com/us/en/support/tracking-support
+        - listitem:
+          - link "Where’s My Package":
+            - /url: https://www.ups.com/us/en/support/tracking-support/where-is-my-package
+        - listitem:
+          - link "Shipping Guides and Resources":
+            - /url: https://www.ups.com/us/en/support/shipping-support
+        - listitem:
+          - link "International Shipping Guides":
+            - /url: https://www.ups.com/us/en/shipping/international-shipping
+        - listitem:
+          - link "Communication Preferences":
+            - /url: https://www.ups.com/marketingpreferences?loc=en_US&id=#/enteremail
+    - listitem:
+      - button "UPS Sites" [expanded]
+      - list:
+        - listitem:
+          - link "About UPS, opens in a new tab":
+            - /url: https://about.ups.com/us/en/home.html
+            - text: About UPS
+            - img
+        - listitem:
+          - link "UPS Jobs, opens in a new tab":
+            - /url: https://www.jobs-ups.com/
+            - text: UPS Jobs
+            - img
+        - listitem:
+          - link "UPS Insights & Resources":
+            - /url: https://www.ups.com/us/en/insights-resources
+        - listitem:
+          - link "UPS Healthcare":
+            - /url: /us/en/ups-healthcare
+        - listitem:
+          - link "UPS Supply Chain Solutions":
+            - /url: /us/en/ups-supplychain
+        - listitem:
+          - link "The UPS Store, opens in a new tab":
+            - /url: https://www.theupsstore.com/
+            - text: The UPS Store
+        - listitem:
+          - link "UPS Developer Portal, opens in a new tab":
+            - /url: https://developer.ups.com/
+            - text: UPS Developer Portal
+    - listitem:
+      - button "UPS Companies" [expanded]
+      - list:
+        - listitem:
+          - link "Happy Returns":
+            - /url: https://www.ups.com/us/en/ups-happyreturns
+        - listitem:
+          - link "Roadie":
+            - /url: https://www.ups.com/us/en/ups-roadie
+        - listitem:
+          - link "UPS Secure Commerce":
+            - /url: https://www.ups.com/us/en/ups-securecommerce
+        - listitem:
+          - link "Delivery Solutions, opens in a new tab":
+            - /url: https://deliverysolutions.co/
+            - text: Delivery Solutions
+            - img
+    - listitem:
+      - button "Connect with Us" [expanded]
+      - list:
+        - listitem:
+          - link "Facebook, opens in a new tab":
+            - /url: https://www.facebook.com/ups
+            - img
+            - text: Facebook
+            - img
+        - listitem:
+          - link "X, opens in a new tab":
+            - /url: https://twitter.com/UPS
+            - img
+            - text: X
+            - img
+        - listitem:
+          - link "Instagram, opens in a new tab":
+            - /url: https://www.instagram.com/ups/
+            - img
+            - text: Instagram
+            - img
+        - listitem:
+          - link "LinkedIn, opens in a new tab":
+            - /url: https://www.linkedin.com/company/ups
+            - img
+            - text: LinkedIn
+            - img
+        - listitem:
+          - link "YouTube, opens in a new tab":
+            - /url: https://www.youtube.com/c/UPS
+            - text: YouTube
+  - list:
+    - listitem:
+      - list:
+        - listitem:
+          - link "Global Home":
+            - /url: https://www.ups.com/global.html
+        - listitem:
+          - link "Protect Against Fraud":
+            - /url: /us/en/support/shipping-support/legal-terms-conditions/fight-fraud
+        - listitem:
+          - link "Terms and Conditions":
+            - /url: /us/en/support/shipping-support/legal-terms-conditions
+        - listitem:
+          - link "Website Terms of Use":
+            - /url: /us/en/support/shipping-support/legal-terms-conditions/website-terms-of-use
+        - listitem:
+          - link "Your California Privacy Rights":
+            - /url: /us/en/support/shipping-support/legal-terms-conditions/california-privacy-rights
+        - listitem:
+          - link "Privacy Notice":
+            - /url: /us/en/support/shipping-support/legal-terms-conditions/privacy-notice
+        - listitem:
+          - link "Cookie Settings":
+            - /url: "#cookie-settings"
+            - button "Cookie Settings"
+        - listitem:
+          - link "Do Not Sell or Share My Personal Information":
+            - /url: https://www.ups.com/ppwa/doWork?loc=en_US
+  - paragraph: Copyright ©1994-2026 United Parcel Service of America, Inc. All rights reserved.
+- iframe

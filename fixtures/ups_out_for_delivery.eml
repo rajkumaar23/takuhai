@@ -1,0 +1,13 @@
+From: shipment-tracking@ups.com
+To: you@example.com
+Subject: UPS: Your package is out for delivery
+Date: Mon, 14 Dec 2026 07:15:00 -0800
+Message-ID: <ups-ofd-1z@ups.com>
+MIME-Version: 1.0
+Content-Type: text/plain; charset="utf-8"
+
+Good news — your package is out for delivery today.
+
+Tracking Number: 1ZQQ11111111111111
+
+Delivery expected by 9:00 PM.

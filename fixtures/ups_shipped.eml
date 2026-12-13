@@ -1,0 +1,13 @@
+From: shipment-tracking@ups.com
+To: you@example.com
+Subject: UPS: Your shipment is on its way
+Date: Sat, 12 Dec 2026 04:41:55 -0800
+Message-ID: <ups-ship-1z@ups.com>
+MIME-Version: 1.0
+Content-Type: text/plain; charset="utf-8"
+
+Your UPS shipment is on its way.
+
+Tracking Number: 1ZXY7890W123456789
+
+You can track your package at ups.com/track.

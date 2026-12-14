@@ -176,6 +176,7 @@ const (
 		.find(x=>/view more details/i.test(x.textContent||''));
 		if(b){b.click(); return 1} return 0; })()`
 	innerTextJS = `(document.body.innerText||'').replace(/\s+/g,' ')`
+	rawTextJS   = `(document.body.innerText||'')`
 )
 
 func mustEval(sess *cdp.Session, ctx context.Context, expr string) any {

@@ -1,6 +1,9 @@
-// Parsers for the browser-rendered UPS and USPS tracking pages (innerText).
-// Complements the FedEx browser parsers; modelled on the same anchor +
-// stage-match approach. Structures verified against live captures (2026-12).
+// Parsers for the browser-rendered UPS and USPS tracking pages. The
+// history parsers work on the RAW innerText (line-structured): scans are
+// clean "<stage> / <location> / <date>" line blocks, and that structure is
+// what keeps the summary prose and page chrome out of scan fields. The
+// summary parsers work on the whitespace-collapsed text. Structures
+// verified against live captures (2026-12).
 package tracking
 
 import (
@@ -12,9 +15,45 @@ import (
 	"github.com/rajkumaar23/takuhai/internal/db"
 )
 
+// --- shared line helpers ---------------------------------------------------
+
+// textLines splits raw innerText into trimmed, non-empty lines.
+func textLines(text string) []string {
+	out := make([]string, 0, 64)
+	for _, l := range strings.Split(text, "\n") {
+		if l = strings.TrimSpace(l); l != "" {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// indexOfLine returns the index of the first line equal to s, or -1.
+func indexOfLine(lines []string, s string) int {
+	for i, l := range lines {
+		if l == s {
+			return i
+		}
+	}
+	return -1
+}
+
+// matchStageExact returns the known stage that exactly matches the line
+// (case-insensitive), or "".
+func matchStageExact(line string, stages []string) string {
+	low := strings.ToLower(line)
+	for _, s := range stages {
+		if low == strings.ToLower(s) {
+			return s
+		}
+	}
+	return ""
+}
+
 // --- UPS (browser-rendered) ------------------------------------------------
 
-// Known UPS scan stages (longest/most-specific first for prefix matching).
+// Known UPS scan stages (exact, case-insensitive matches inside history
+// blocks; sub-scans like "Arrived at Facility" double as description text).
 var upsStages = []string{
 	"Exception Delivered",
 	"Processing at UPS Facility",
@@ -28,19 +67,18 @@ var upsStages = []string{
 	"Delivered",
 }
 
-// UPS history anchor: "MM/DD/YYYY H:MM P.M."
-var upsAnchorRe = regexp.MustCompile(`(\d{1,2}/\d{1,2}/\d{4})\s+(\d{1,2}:\d{2})\s*([AP])\.?\s*[Mm]\.?`)
+// UPS history date line: "MM/DD/YYYY" (the time follows on its own line).
+var upsDateLineRe = regexp.MustCompile(`^\d{1,2}/\d{1,2}/\d{4}$`)
 
-// Trailing location: "City, ST[, Country]" or a bare country ("United States").
-var upsLocationRe = regexp.MustCompile(
-	`([A-Za-z][A-Za-z .]*,\s*[A-Z]{2},?\s*[A-Za-z ]*|[A-Z][a-z]+ [A-Z][a-z]+)\s*$`)
+// UPS history time line: "12:03 P.M."
+var upsTimeLineRe = regexp.MustCompile(`^(\d{1,2}):(\d{2})\s*([AP])\.?\s*\.?\s*M\.?$`)
 
-// UPS summary: status line + latest-event line.
+// UPS summary regexes (collapsed text).
 var (
-	upsStatusRe   = regexp.MustCompile(`(?i)Delivery Notice\s+(.+?)\s+(?:check_circle|content_copy|\d)`)
-	upsActiveRe   = regexp.MustCompile(`(Exception Delivered|Label Created|We Have Your Package|On the Way|Out for Delivery|Delivered|Processing at UPS Facility|Pre-Shipment Info Sent to UPS)\s+active`)
-	upsEventRe    = regexp.MustCompile(`((?:Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)day,\s+[A-Z][a-z]+ \d{1,2}[^.]*?\d{1,2}:\d{2}\s*[AP]\.?M\.?)`)
-	upsDelivToRe  = regexp.MustCompile(`(?i)Delivered To:\s*([A-Z][A-Za-z .,]+)`)
+	upsStatusRe  = regexp.MustCompile(`(?i)Delivery Notice\s+(.+?)\s+(?:check_circle|content_copy|\d)`)
+	upsActiveRe  = regexp.MustCompile(`(Exception Delivered|Label Created|We Have Your Package|On the Way|Out for Delivery|Delivered|Processing at UPS Facility|Pre-Shipment Info Sent to UPS)\s+active`)
+	upsEventRe   = regexp.MustCompile(`((?:Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)day,\s+[A-Z][a-z]+ \d{1,2}[^.]*?\d{1,2}:\d{2}\s*[AP]\.?M\.?)`)
+	upsDelivToRe = regexp.MustCompile(`(?i)Delivered To:\s*([A-Z][A-Za-z .,]+)`)
 )
 
 // ParseUPSSummary parses the rendered UPS summary page.
@@ -71,65 +109,167 @@ func ParseUPSSummary(text string) (pageSummary, bool) {
 	return pageSummary{StatusText: status, Detail: detail}, true
 }
 
-// ParseUPSHistoryText parses the expanded UPS "Package History" scan list.
+// ParseUPSHistoryText parses the expanded UPS "Package History" scan list
+// from the RAW (line-structured) page text. A scan is a date line, an
+// optional time line, a stage line, then description/location lines until
+// the next scan or a section stop. Page chrome (icon-font names, fraud-
+// warning links) is filtered; unknown stages are skipped rather than guessed.
 func ParseUPSHistoryText(text string) []db.TrackingEventIn {
-	i := strings.Index(text, "Package History")
-	if i < 0 {
+	lines := textLines(text)
+	start := indexOfLine(lines, "Package History")
+	if start < 0 {
 		return nil
 	}
-	section := text[i:]
-	for _, stop := range []string{"Proof of Delivery", "Shipment Details", "Stay Safe"} {
-		if j := strings.Index(section, stop); j > 0 {
-			section = section[:j]
+	var events []db.TrackingEventIn
+	i := start + 1
+	for i < len(lines) {
+		l := lines[i]
+		if isUPSStopLine(l) {
 			break
 		}
-	}
-	anchors := upsAnchorRe.FindAllStringSubmatchIndex(section, -1)
-	var events []db.TrackingEventIn
-	for k, a := range anchors {
-		dm := strings.Split(section[a[2]:a[3]], "/")
-		if len(dm) != 3 {
+		if !upsDateLineRe.MatchString(l) {
+			i++
 			continue
 		}
-		tparts := strings.Split(section[a[4]:a[5]], ":")
-		if len(tparts) != 2 {
+		hh, mm := 0, "00"
+		j := i + 1
+		if j < len(lines) && upsTimeLineRe.MatchString(lines[j]) {
+			m := upsTimeLineRe.FindStringSubmatch(lines[j])
+			h, _ := strconv.Atoi(m[1])
+			if strings.ToUpper(m[3]) == "P" && h != 12 {
+				h += 12
+			} else if strings.ToUpper(m[3]) == "A" && h == 12 {
+				h = 0
+			}
+			hh, mm = h, m[2]
+			j++ // consume the time line
+		}
+		var body []string
+		for j < len(lines) {
+			n := lines[j]
+			if upsDateLineRe.MatchString(n) || isUPSStopLine(n) {
+				break
+			}
+			j++
+			if isUPSChromeLine(n) {
+				continue
+			}
+			body = append(body, n)
+		}
+		i = j
+		if len(body) == 0 {
 			continue
 		}
-		hh, _ := strconv.Atoi(tparts[0])
-		mm := tparts[1]
-		ap := strings.ToUpper(section[a[6]:a[7]])
-		if ap == "P" && hh != 12 {
-			hh += 12
-		} else if ap == "A" && hh == 12 {
-			hh = 0
+		stage := matchStageExact(body[0], upsStages)
+		if stage == "" {
+			continue // unknown stage — skip rather than guess
 		}
-		end := len(section)
-		if k+1 < len(anchors) {
-			end = anchors[k+1][0]
+		desc, loc := "", ""
+		for _, b := range body[1:] {
+			if matchStageExact(b, upsStages) != "" {
+				if desc == "" {
+					desc = b // sub-scan ("Arrived at Facility") — description
+				}
+				continue
+			}
+			if loc == "" && upsLocationOK(b) {
+				loc = b
+				continue
+			}
+			if desc == "" {
+				desc = b
+			}
 		}
-		content := strings.TrimSpace(section[a[1]:end])
-		status, rest := matchStage(content, upsStages)
-		loc := ""
-		if lm := upsLocationRe.FindStringSubmatchIndex(rest); lm != nil {
-			loc = strings.TrimSpace(rest[lm[2]:lm[3]])
-			rest = strings.TrimSpace(rest[:lm[0]])
-		}
-		yr, _ := strconv.Atoi(dm[2])
-		mo, _ := strconv.Atoi(dm[0])
-		d, _ := strconv.Atoi(dm[1])
+		yr, mo, d := parseSlashDate(l)
 		events = append(events, db.TrackingEventIn{
 			At:          fmt.Sprintf("%04d-%02d-%02dT%02d:%s", yr, mo, d, hh, mm),
-			Stage:       status,
-			Description: rest,
+			Stage:       stage,
+			Description: desc,
 			Location:    loc,
 		})
 	}
 	return events
 }
 
+// isUPSStopLine reports whether a line ends the history section.
+func isUPSStopLine(s string) bool {
+	switch s {
+	case "Shipment Details", "Support", "Proof of Delivery":
+		return true
+	}
+	return false
+}
+
+// isUPSChromeLine reports whether a line is page furniture rather than
+// scan content (icon-font names, fraud-warning links, UI labels).
+func isUPSChromeLine(s string) bool {
+	if strings.Contains(s, "chevron_right") || strings.Contains(s, "keyboard_arrow") {
+		return true
+	}
+	switch s {
+	case "lock", "Select Time Zone", "Local Time", "Copy Tracking Number",
+		"check", "close", "help", "arrow_circle_right", "content_copy":
+		return true
+	}
+	for _, m := range []string{"Stay Safe", "Avoid Fraud", "Received a text",
+		"Notify Me", "Change My Delivery", "File a Claim", "Tips to Avoid",
+		"Tracking number copied", "Create a profile", "Personalized discounts",
+		"Saved addresses", "Tracking notifications"} {
+		if strings.Contains(s, m) {
+			return true
+		}
+	}
+	return false
+}
+
+// upsLocationOK reports whether a line looks like a location ("Ft Wayne,
+// IN, United States", "SEATTLE WA DISTRIBUTION CENTER", "United States")
+// rather than a description sentence.
+func upsLocationOK(s string) bool {
+	if s == "" || len(s) > 48 || strings.ContainsAny(s, ".?!:;") {
+		return false
+	}
+	if s[0] < 'A' || s[0] > 'Z' {
+		return false
+	}
+	if strings.Contains(s, ",") {
+		return true // "City, ST, Country"
+	}
+	low := strings.ToLower(s)
+	for _, w := range []string{"center", "facility", "station", "hub", "locker",
+		"terminal", "plaza", "depot"} {
+		if strings.Contains(low, w) {
+			return true
+		}
+	}
+	fields := strings.Fields(s)
+	if len(fields) == 0 || len(fields) > 3 {
+		return false
+	}
+	for _, f := range fields {
+		if f[0] < 'A' || f[0] > 'Z' {
+			return false // a lowercase-starting word — prose
+		}
+	}
+	return true
+}
+
+// parseSlashDate splits "MM/DD/YYYY".
+func parseSlashDate(s string) (yr, mo, d int) {
+	parts := strings.Split(s, "/")
+	if len(parts) != 3 {
+		return 0, 0, 0
+	}
+	yr, _ = strconv.Atoi(parts[2])
+	mo, _ = strconv.Atoi(parts[0])
+	d, _ = strconv.Atoi(parts[1])
+	return
+}
+
 // --- USPS (browser-rendered) -----------------------------------------------
 
-// Known USPS scan stages (longest/most-specific first).
+// Known USPS scan stages (exact, case-insensitive). "Arrived at Hub" and
+// "Preparing for Delivery" are real USPS scans seen in the wild.
 var uspsStages = []string{
 	"Pre-Shipment Info Sent to USPS",
 	"Arrived at USPS Facility",
@@ -138,28 +278,29 @@ var uspsStages = []string{
 	"Processing at USPS Facility",
 	"Arrived at USPS Regional Facility",
 	"Departed USPS Regional Facility",
+	"Arrived at Hub",
+	"Preparing for Delivery",
 	"Out for Delivery",
 	"Delivered",
 }
 
-// USPS history date anchor: "Month DD, YYYY" with optional " H:MM PM".
-var uspsDateRe = regexp.MustCompile(
-	`(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{1,2}),\s*(\d{4})(?:\s+(\d{1,2}:\d{2}\s*[AP]M))?`)
+// USPS history date line: "Month DD, YYYY" with optional " H:MM AM|PM".
+var uspsDateLineRe = regexp.MustCompile(
+	`^(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{1,2}),\s*(\d{4})(?:\s+(\d{1,2}:\d{2})\s*([APap])\.?\s*[Mm]\.?)?$`)
 
-// Trailing USPS location: "CITY ST ..." facility name or "City, ST".
-var uspsLocationRe = regexp.MustCompile(
-	`([A-Z][A-Za-z .]*,\s*[A-Z]{2}|[A-Z][A-Z .]+(?:DISTRIBUTION CENTER|FACILITY|STATION)?)\s*$`)
-
-var (
-	uspsExpectRe  = regexp.MustCompile(`(?i)Expected Delivery on\s+([A-Za-z]+ \d{1,2} [A-Za-z]+ \d{4}(?:\s+by \d{1,2}:\d{2}\s*[ap]m)?)`)
-	uspsDescRe    = regexp.MustCompile(`(?i)Expected Delivery on\s+[A-Za-z]+ \d{1,2} [A-Za-z]+ \d{4}(?:\s+by \d{1,2}:\d{2}\s*[ap]m)?\s*(.+?)\s*(?:Get More|Out of USPS Tracking|USPS Tracking Plus)`)
-)
+// USPS city-state location: "SEATTLE, WA 98121" / "MCDONOUGH, GA 30253".
+var uspsCityStateRe = regexp.MustCompile(`^[A-Z][A-Za-z .]*,\s*[A-Z]{2}\b`)
 
 var uspsMonths = map[string]int{
 	"January": 1, "February": 2, "March": 3, "April": 4, "May": 5, "June": 6,
 	"July": 7, "August": 8, "September": 9, "October": 10, "November": 11,
 	"December": 12,
 }
+
+var (
+	uspsExpectRe = regexp.MustCompile(`(?i)Expected Delivery on\s+([A-Za-z]+ \d{1,2} [A-Za-z]+ \d{4}(?:\s+by \d{1,2}:\d{2}\s*[ap]m)?)`)
+	uspsDescRe   = regexp.MustCompile(`(?i)Expected Delivery on\s+[A-Za-z]+ \d{1,2} [A-Za-z]+ \d{4}(?:\s+by \d{1,2}:\d{2}\s*[ap]m)?\s*(.+?)\s*(?:Get More|Out of USPS Tracking|USPS Tracking Plus)`)
+)
 
 // ParseUSPSSummary parses the rendered USPS summary page.
 func ParseUSPSSummary(text string) (pageSummary, bool) {
@@ -182,73 +323,92 @@ func ParseUSPSSummary(text string) (pageSummary, bool) {
 	return pageSummary{StatusText: desc, Detail: detail}, true
 }
 
-// ParseUSPSHistoryText parses the expanded USPS tracking-history scan list.
-// USPS events read "<stage> <location> <Month DD, YYYY> <time>"; date anchors
-// whose preceding text matches a known stage become events (the prose summary
-// date never matches a stage, so it is skipped).
+// ParseUSPSHistoryText parses the expanded USPS scan history from the RAW
+// (line-structured) page text. A scan is a "<stage>" line (the latest scan
+// may carry ", Expected Delivery ..." prose, which is dropped) optionally
+// preceded by a "<location>" line, terminated by a full-line date. The
+// summary sentence and stepper labels never form date-terminated blocks,
+// so they are excluded by construction.
 func ParseUSPSHistoryText(text string) []db.TrackingEventIn {
-	anchors := uspsDateRe.FindAllStringSubmatchIndex(text, -1)
+	lines := textLines(text)
 	var events []db.TrackingEventIn
-	prevEnd := 0
-	for _, a := range anchors {
-		// content before this date = candidate "<stage> <location>"
-		content := strings.TrimSpace(text[prevEnd:a[0]])
-		prevEnd = a[1]
-		mon := uspsMonths[text[a[2]:a[3]]]
-		day, _ := strconv.Atoi(text[a[4]:a[5]])
-		yr, _ := strconv.Atoi(text[a[6]:a[7]])
+	for i, l := range lines {
+		m := uspsDateLineRe.FindStringSubmatch(l)
+		if m == nil || i == 0 {
+			continue
+		}
+		mon := uspsMonths[m[1]]
+		day, _ := strconv.Atoi(m[2])
+		yr, _ := strconv.Atoi(m[3])
 		hh, mm := 0, "00"
-		if a[8] >= 0 {
-			if tm := regexp.MustCompile(`(\d{1,2}):(\d{2})\s*([AP])M`).
-				FindStringSubmatch(text[a[8]:a[9]]); tm != nil {
-				h, _ := strconv.Atoi(tm[1])
-				if strings.EqualFold(tm[3], "P") && h != 12 {
-					h += 12
-				} else if strings.EqualFold(tm[3], "A") && h == 12 {
-					h = 0
+		if m[4] != "" {
+			tp := strings.Split(m[4], ":")
+			h, _ := strconv.Atoi(tp[0])
+			if strings.ToUpper(m[5]) == "P" && h != 12 {
+				h += 12
+			} else if strings.ToUpper(m[5]) == "A" && h == 12 {
+				h = 0
+			}
+			hh, mm = h, tp[1]
+		}
+		// Scan block: the line before the date is the location, or the
+		// stage itself when the scan has no location line.
+		stage, loc := "", ""
+		if s := uspsMatchStageLine(lines[i-1]); s != "" {
+			stage = s
+		} else if i >= 2 {
+			if s := uspsMatchStageLine(lines[i-2]); s != "" {
+				stage = s
+				if uspsLocationOK(lines[i-1]) {
+					loc = lines[i-1]
 				}
-				hh, mm = h, tm[2]
 			}
 		}
-		status, loc := matchStageSpace(content, uspsStages)
-		if status == "" {
-			continue // not a scan event (prose / stepper) — skip
+		if stage == "" {
+			continue // prose / stepper / summary — not a scan
 		}
 		events = append(events, db.TrackingEventIn{
-			At:          fmt.Sprintf("%04d-%02d-%02dT%02d:%s", yr, mon, day, hh, mm),
-			Stage:       status,
-			Description: "",
-			Location:    loc,
+			At:       fmt.Sprintf("%04d-%02d-%02dT%02d:%s", yr, mon, day, hh, mm),
+			Stage:    stage,
+			Location: loc,
 		})
 	}
 	return events
 }
 
-// matchStage returns the known stage prefixing content and the remainder.
-func matchStage(content string, stages []string) (string, string) {
-	low := strings.ToLower(content)
-	for _, s := range stages {
-		if strings.HasPrefix(low, strings.ToLower(s)) {
-			return s, strings.TrimSpace(content[len(s):])
+// uspsMatchStageLine matches a known stage at the start of a line. The
+// latest scan renders as "Stage, Expected Delivery ..." — the prose after
+// the comma is dropped (the ETA lives on the card, not the scan).
+func uspsMatchStageLine(line string) string {
+	low := strings.ToLower(line)
+	for _, s := range uspsStages {
+		sl := strings.ToLower(s)
+		if low == sl || strings.HasPrefix(low, sl+",") {
+			return s
 		}
 	}
-	return "", content
+	return ""
 }
 
-// matchStageSpace finds the known stage closest to the end of content (USPS
-// separates stage from location by spaces; the summary prose and stepper
-// precede the first event, so the event's stage is the latest match). Returns
-// the stage plus the text after it as the location.
-func matchStageSpace(content string, stages []string) (string, string) {
-	low := strings.ToLower(content)
-	best, bestIdx := "", -1
-	for _, s := range stages {
-		if i := strings.LastIndex(low, strings.ToLower(s)); i > bestIdx {
-			best, bestIdx = s, i
+// uspsLocationOK reports whether a line is a scan location ("SEATTLE, WA
+// 98121", "SEATTLE WA DISTRIBUTION CENTER") and not prose, a date, or a
+// page-furniture line.
+func uspsLocationOK(s string) bool {
+	if s == "" || len(s) > 52 || strings.ContainsAny(s, ".?!:;®") {
+		return false
+	}
+	if uspsDateLineRe.MatchString(s) {
+		return false
+	}
+	if uspsCityStateRe.MatchString(s) {
+		return true
+	}
+	low := strings.ToLower(s)
+	for _, w := range []string{"center", "facility", "station", "hub", "locker",
+		"terminal", "plaza", "depot"} {
+		if strings.Contains(low, w) {
+			return true
 		}
 	}
-	if best == "" {
-		return "", ""
-	}
-	return best, strings.TrimSpace(content[bestIdx+len(best):])
+	return false
 }

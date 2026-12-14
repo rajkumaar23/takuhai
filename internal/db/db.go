@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"regexp"
 	"sort"
 	"strings"
@@ -24,6 +25,9 @@ import (
 var statusOrder = map[string]int{
 	"shipped": 1, "in_transit": 2, "out_for_delivery": 3, "delivered": 4,
 }
+
+// StatusRank returns the forward-only ladder rank of a status (0 = unknown).
+func StatusRank(status string) int { return statusOrder[status] }
 
 const archived = "archived"
 
@@ -194,6 +198,22 @@ func (d *DB) init() error {
 	for _, col := range []string{"last_checked_at TEXT", "tracking_detail TEXT"} {
 		_, _ = d.sql.Exec("ALTER TABLE shipments ADD COLUMN " + col) // ignore if present
 	}
+	// One-time cleanup: older builds re-inserted scan history every poll
+	// because the UNIQUE(shipment_id, at, description) index treats NULL
+	// descriptions as distinct. Drop the dupes, keeping the oldest row.
+	if n, err := d.DedupTrackingEvents(); err != nil {
+		slog.Warn("tracking: dedupe failed", "err", err)
+	} else if n > 0 {
+		slog.Info("tracking: removed duplicate events", "count", n)
+	}
+	// Earlier parser builds bled page chrome and summary prose into carrier
+	// scan fields. Remove those rows; the next tracking pass re-fetches
+	// clean history. Idempotent.
+	if n, err := d.cleanupCorruptEvents(); err != nil {
+		slog.Warn("cleanup: corrupt-event sweep failed", "err", err)
+	} else if n > 0 {
+		slog.Info("cleanup: removed corrupt tracking events", "count", n)
+	}
 	return nil
 }
 
@@ -211,6 +231,22 @@ func strPtr(s *string) string {
 	return *s
 }
 
+// DedupTrackingEvents deletes duplicate tracking events, keeping the
+// oldest (lowest id) per event signature. NULL-safe.
+func (d *DB) DedupTrackingEvents() (int, error) {
+	res, err := d.sql.Exec(`DELETE FROM tracking_events
+	    WHERE id NOT IN (
+	        SELECT MIN(id) FROM tracking_events
+	        GROUP BY shipment_id, COALESCE(at,''), COALESCE(stage,''),
+	                 COALESCE(location,''), COALESCE(description,'')
+	    )`)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
+}
+
 // RecordTrackingEvents inserts carrier/email history events (deduped by
 // shipment+at+description). Returns the insert count.
 func (d *DB) RecordTrackingEvents(shipmentID int64, events []TrackingEventIn, source string) int {
@@ -224,6 +260,16 @@ func (d *DB) RecordTrackingEvents(shipmentID int64, events []TrackingEventIn, so
 		src := ev.Source
 		if src == "" {
 			src = source
+		}
+		// NULL-safe dedupe: check the full event signature before inserting
+		// (the UNIQUE index ignores NULL descriptions, which USPS scans have).
+		var dup int
+		if err := d.sql.QueryRow(`SELECT 1 FROM tracking_events
+		    WHERE shipment_id = ? AND at IS ? AND stage IS ?
+		      AND location IS ? AND description IS ? LIMIT 1`,
+			shipmentID, nullIfEmpty(at), nullIfEmpty(ev.Stage),
+			nullIfEmpty(ev.Location), nullIfEmpty(desc)).Scan(&dup); err == nil {
+			continue
 		}
 		res, err := d.sql.Exec(`INSERT OR IGNORE INTO tracking_events
 		   (shipment_id, at, stage, description, location, source, raw)
@@ -858,4 +904,76 @@ func (d *DB) TrackingCandidates(archiveHours int) ([]TrackingCandidate, error) {
 		out = append(out, c)
 	}
 	return out, rows.Err()
+}
+
+// cleanupCorruptEvents deletes carrier tracking events corrupted by earlier
+// parser builds: summary prose and page chrome bled into scan fields (e.g.
+// locations starting with ", ", descriptions containing icon-font names).
+// The next tracking pass re-fetches clean history. Idempotent.
+func (d *DB) cleanupCorruptEvents() (int, error) {
+	rows, err := d.sql.Query(`SELECT id, description, location FROM tracking_events
+	    WHERE source = 'carrier'`)
+	if err != nil {
+		return 0, fmt.Errorf("query carrier events: %w", err)
+	}
+	defer rows.Close()
+	var bad []int64
+	for rows.Next() {
+		var id int64
+		var desc, loc *string
+		if err := rows.Scan(&id, &desc, &loc); err != nil {
+			continue
+		}
+		if corruptCarrierEvent(strPtr(desc), strPtr(loc)) {
+			bad = append(bad, id)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return 0, fmt.Errorf("scan carrier events: %w", err)
+	}
+	for _, id := range bad {
+		if _, err := d.sql.Exec("DELETE FROM tracking_events WHERE id = ?", id); err != nil {
+			return len(bad), fmt.Errorf("delete event %d: %w", id, err)
+		}
+	}
+	return len(bad), nil
+}
+
+// corruptCarrierEvent reports whether a carrier scan row was corrupted by an
+// old parser build.
+func corruptCarrierEvent(desc, loc string) bool {
+	if strings.HasPrefix(loc, ", ") || loc == "on" || loc == "by" || loc == "at" {
+		return true
+	}
+	if strings.HasPrefix(desc, ", ") {
+		return true
+	}
+	low := strings.ToLower(loc)
+	for _, s := range corruptStagePhrases {
+		if strings.HasPrefix(low, strings.ToLower(s)+" ") {
+			return true
+		}
+	}
+	for _, m := range corruptDescMarkers {
+		if strings.Contains(desc, m) {
+			return true
+		}
+	}
+	return false
+}
+
+var corruptStagePhrases = []string{
+	"arrived at facility", "departed from facility", "processing at ups facility",
+	"we have your package", "label created", "out for delivery", "on the way",
+	"arrived at hub", "preparing for delivery", "arrived at usps facility",
+	"departed usps facility", "accepted at usps facility",
+	"processing at usps facility", "arrived at usps regional facility",
+	"departed usps regional facility", "pre-shipment info sent to usps",
+	"pre-shipment info sent to ups", "exception delivered",
+}
+
+var corruptDescMarkers = []string{
+	"chevron_right", "keyboard_arrow", "Stay Safe", "Avoid Fraud",
+	"Received a text", "Notify Me", "Change My Delivery", "File a Claim",
+	"Tips to Avoid", "Tracking number copied",
 }

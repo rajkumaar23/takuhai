@@ -33,9 +33,10 @@ type carrierProfile struct {
 	rendered     func(txt string) bool       // summary rendered?
 	failed       func(txt, href string) bool // not-found / error page?
 	summary      func(txt string) (pageSummary, bool)
-	detailsJS    string // expands the scan history (clicked once)
-	historyReady func(txt string) bool       // history loaded?
+	detailsJS    string                // expands the scan history (clicked once)
+	historyReady func(txt string) bool // history loaded?
 	history      func(txt string) []db.TrackingEventIn
+	rawHistory   bool // parse history from RAW innerText (line structure matters)
 }
 
 // cdpProvider tracks carriers through the user's trusted browser over CDP.
@@ -213,10 +214,14 @@ func (p *cdpProvider) fetchOne(tn string) (TrackingResult, error) {
 		ec()
 	}
 	var events []db.TrackingEventIn
+	histJS := innerTextJS
+	if p.profile.rawHistory {
+		histJS = rawTextJS // UPS/USPS history parsers need the line structure
+	}
 	for i := 0; i < 8; i++ {
 		time.Sleep(3 * time.Second)
 		ectx, ec := context.WithTimeout(ctx, 10*time.Second)
-		txt2 := fmt.Sprint(mustEval(sess, ectx, innerTextJS))
+		txt2 := fmt.Sprint(mustEval(sess, ectx, histJS))
 		ec()
 		if p.profile.historyReady(txt2) {
 			events = p.profile.history(txt2)
@@ -282,12 +287,13 @@ func upsProfile() carrierProfile {
 			return strings.Contains(low, "we're sorry") || strings.Contains(low, "no results") ||
 				strings.Contains(low, "not found")
 		},
-		summary: ParseUPSSummary,
+		summary:   ParseUPSSummary,
 		detailsJS: upsShowDetailsJS,
 		historyReady: func(txt string) bool {
 			return strings.Contains(txt, "Package History")
 		},
-		history: ParseUPSHistoryText,
+		history:    ParseUPSHistoryText,
+		rawHistory: true,
 	}
 }
 
@@ -308,11 +314,12 @@ func uspsProfile() carrierProfile {
 			return strings.Contains(low, "not found") || strings.Contains(low, "no results") ||
 				strings.Contains(low, "we're sorry")
 		},
-		summary: ParseUSPSSummary,
+		summary:   ParseUSPSSummary,
 		detailsJS: uspsShowHistoryJS,
 		historyReady: func(txt string) bool {
 			return strings.Contains(txt, "Tracking History")
 		},
-		history: ParseUSPSHistoryText,
+		history:    ParseUSPSHistoryText,
+		rawHistory: true,
 	}
 }

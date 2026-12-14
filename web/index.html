@@ -153,17 +153,29 @@
   .formrow input::placeholder{color:var(--placeholder)}
   .formrow input:focus,.formrow select:focus{outline:none;border-color:var(--blue);
     box-shadow:0 0 0 3.5px var(--focus)}
-  .datewrap{flex:1;display:flex;align-items:center;gap:7px;padding:0 12px;border-radius:12px;
-    height:48px;border:0.5px solid var(--hairline);background:var(--glass);
-    box-shadow:inset 0 1px 2px rgba(0,0,0,.10)}
-  .datewrap .dtlabel{font-size:11px;font-weight:600;color:var(--secondary);letter-spacing:.05em;flex:none}
-  .datewrap input{flex:1;min-width:0;border:none;background:transparent;box-shadow:none;height:100%;
-    font:inherit;font-size:16px;color:var(--text);padding:0}
-  .datewrap input::-webkit-calendar-picker-indicator{opacity:.55;cursor:pointer}
-  .datewrap input:focus{outline:none}
-  #f-eta{color:var(--placeholder)}
-  #f-eta.has-value{color:var(--text)}
-  .datewrap:focus-within{border-color:var(--blue);box-shadow:0 0 0 3.5px var(--focus)}
+  /* form title text block */
+  .ft-text{display:flex;flex-direction:column;gap:2px;min-width:0}
+  .ft-main{font-size:15px;font-weight:600;letter-spacing:-.01em;line-height:1.2}
+  .ft-sub{font-size:12px;color:var(--tertiary);letter-spacing:-.005em;line-height:1.3}
+  /* small uppercase field labels */
+  .flabel{display:block;font-size:10.5px;font-weight:600;letter-spacing:.07em;
+    text-transform:uppercase;color:var(--tertiary);margin:0 0 5px 2px}
+  /* tracking-number hero field with leading icon */
+  .tn-wrap{position:relative;margin-bottom:12px}
+  .tn-icon{position:absolute;left:13px;top:50%;transform:translateY(-50%);
+    width:17px;height:17px;color:var(--tertiary);pointer-events:none}
+  .tn-hero{
+    width:100%;font:inherit;font-size:17px;font-weight:500;color:var(--label);
+    height:52px;padding:0 14px 0 40px;border-radius:12px;
+    border:0.5px solid var(--hairline);background:var(--glass-fill);
+    box-shadow:inset 0 1px 2px rgba(0,0,0,.10);
+    appearance:none;-webkit-appearance:none;
+  }
+  .tn-hero::placeholder{color:var(--placeholder);font-weight:400}
+  .tn-hero:focus{outline:none;border-color:var(--blue);box-shadow:0 0 0 3.5px var(--focus)}
+  /* label+control groups sharing a row */
+  .fgroup{flex:1;min-width:0}
+  .fgroup select,.fgroup input{width:100%}
   .btn{
     font:inherit;font-size:16px;font-weight:600;letter-spacing:-.01em;color:var(--label);
     border:0.5px solid var(--hairline);background:var(--glass-fill-hi);
@@ -306,8 +318,9 @@
   /* ---------- History sheet (iOS-style bottom sheet / centered dialog) ---------- */
   .row-right{margin-left:auto;display:flex;align-items:center;gap:7px}
   .ev-count{display:inline-flex;align-items:center;gap:4px;font-size:11.5px;font-weight:600;
-    color:var(--tertiary);padding:3.5px 8px;border-radius:999px;
-    background:var(--glass-fill);border:0.5px solid var(--hairline)}
+    color:var(--tertiary);padding:3.5px 8px;border-radius:999px;cursor:pointer;
+    background:var(--glass-fill);border:0.5px solid var(--hairline);transition:color .15s,border-color .15s}
+  .ev-count:hover{color:var(--blue);border-color:rgba(10,132,255,.4)}
   .ev-count svg{width:12px;height:12px}
   .sheet-backdrop{position:fixed;inset:0;z-index:40;background:rgba(0,0,0,.45);
     backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);
@@ -329,13 +342,14 @@
     margin:8px auto 2px;flex:none}
   .sheet-head{display:flex;align-items:center;gap:10px;padding:12px 16px;
     border-bottom:0.5px solid var(--hairline);flex:none}
-  .sheet-id{min-width:0}
+  .sheet-id{flex:1;min-width:0}
   .sheet-carrier{font-size:14px;font-weight:600;letter-spacing:-.01em}
   .sheet-tn{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;
     color:var(--secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .sheet-orderref{font-size:11.5px;color:var(--tertiary);margin-top:2px}
   .sheet-head .status{margin-left:0}
   .sheet-close{margin-left:auto}
-  .sheet-body{overflow-y:auto;padding:16px 18px 22px;-webkit-overflow-scrolling:touch;
+  .sheet-body{overflow-y:auto;padding:16px 18px 40px;-webkit-overflow-scrolling:touch;
     -webkit-mask-image:linear-gradient(to bottom,#000 calc(100% - 18px),transparent);
     mask-image:linear-gradient(to bottom,#000 calc(100% - 18px),transparent)}
   .timeline{position:relative;padding-left:24px}
@@ -349,10 +363,24 @@
     box-shadow:0 0 0 3.5px rgba(10,132,255,.18)}
   .tl-when{font-size:13.5px;font-weight:600;letter-spacing:-.01em}
   .tl-src{font-size:9.5px;font-weight:600;color:var(--secondary);text-transform:uppercase;
-    letter-spacing:.06em;margin-left:7px}
+    letter-spacing:.06em;margin-left:7px;padding:1.5px 7px;border-radius:999px;
+    background:var(--glass-fill);border:0.5px solid var(--separator)}
   .tl-desc{font-size:13px;color:var(--secondary);margin-top:2px}
   .tl-stage{font-weight:600;color:var(--label)}
   .tl-loc{font-size:12px;color:var(--secondary);margin-top:1px}
+  /* ---------- Light-mode contrast + timeline polish ---------- */
+  [data-theme="light"] .status.s-out_for_delivery{color:#B25000;background:rgba(255,149,0,.15);border-color:rgba(255,149,0,.38)}
+  [data-theme="light"] .status.s-delivered{color:#248A3D;background:rgba(52,199,89,.14);border-color:rgba(52,199,89,.35)}
+  [data-theme="light"] .status.s-in_transit{color:#0062CC;background:rgba(0,122,255,.10);border-color:rgba(0,122,255,.30)}
+  [data-theme="light"] .status.s-shipped{color:rgba(60,60,67,.88);background:rgba(120,120,128,.12);border-color:rgba(120,120,128,.28)}
+  [data-theme="light"] .tl-dot{background:#fff;border-color:rgba(60,60,67,.45);box-shadow:0 1px 3px rgba(0,0,0,.18)}
+  [data-theme="dark"] .tl-dot{border-color:rgba(255,255,255,.30)}
+  [data-theme="light"] .timeline::before{background:rgba(60,60,67,.18)}
+  [data-theme="light"] .tl-desc{color:rgba(60,60,67,.78)}
+  [data-theme="light"] .tl-loc{color:rgba(60,60,67,.62)}
+  [data-theme="light"] .tl-src{color:rgba(60,60,67,.75);background:rgba(120,120,128,.10);border-color:rgba(120,120,128,.22)}
+  [data-theme="light"] .sheet-orderref{color:rgba(60,60,67,.62)}
+  [data-theme="light"] .sheet-tn{color:rgba(60,60,67,.72)}
 </style>
 </head>
 <body>
@@ -370,21 +398,31 @@
   <form id="addform" class="glass" autocomplete="off">
     <div class="form-title">
       <span class="plus"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg></span>
-      Add a tracking number
+      <span class="ft-text">
+        <span class="ft-main">Add a tracking number</span>
+        <span class="ft-sub">Takuhai watches it and keeps you posted.</span>
+      </span>
     </div>
-    <div class="formrow">
-      <select id="f-carrier" aria-label="Carrier"></select>
-      <input id="f-tn" placeholder="Tracking number" autocapitalize="characters"
+    <label class="flabel" for="f-tn">Tracking number</label>
+    <div class="tn-wrap">
+      <svg class="tn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>
+      <input id="f-tn" class="tn-hero" placeholder="Paste or type it" autocapitalize="characters"
              autocorrect="off" spellcheck="false" required>
     </div>
     <div class="formrow">
-      <input id="f-item" placeholder="What is it?">
-      <div class="datewrap">
-        <span class="dtlabel">ETA</span>
-        <input id="f-eta" type="date" aria-label="Expected delivery date">
+      <div class="fgroup">
+        <label class="flabel" for="f-carrier">Carrier</label>
+        <select id="f-carrier" aria-label="Carrier"></select>
+      </div>
+      <div class="fgroup">
+        <label class="flabel" for="f-item">What is it?</label>
+        <input id="f-item" placeholder="Optional">
       </div>
     </div>
-    <button type="submit" class="btn primary wide">Add</button>
+    <button type="submit" class="btn primary wide">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+      Add
+    </button>
   </form>
   <div id="app"><p class="empty">Loading…</p></div>
 </main>
@@ -397,6 +435,7 @@
     <div class="sheet-id">
       <div class="sheet-carrier" id="sheet-carrier"></div>
       <div class="sheet-tn" id="sheet-tn"></div>
+      <div class="sheet-orderref" id="sheet-orderref"></div>
     </div>
     <span class="status" id="sheet-status"></span>
     <button class="icon-btn sheet-close" id="sheet-close" aria-label="Close">
@@ -454,6 +493,29 @@ function ago(iso){
 function escapeHtml(x){ return String(x??"").replace(/[&<>"']/g,
   c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
 
+// copyText copies text to the clipboard: the async Clipboard API where it
+// works, with an execCommand fallback for iOS/WebKit focus quirks (the
+// Clipboard API rejects with "Document is not focused" exactly when people
+// tap this on phones).
+async function copyText(text){
+  if(navigator.clipboard && window.isSecureContext){
+    try{ await navigator.clipboard.writeText(text); return true; }
+    catch(e){ /* fall through to the fallback */ }
+  }
+  try{
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.cssText = "position:fixed;top:-1000px;left:0;opacity:0";
+    document.body.appendChild(ta);
+    ta.focus(); ta.select();
+    try{ ta.setSelectionRange(0, text.length); }catch(e){}
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return ok;
+  }catch(e){ return false; }
+}
+
 function stepper(s, advanced){
   const stage = STAGE[s.status] ?? 0;
   const fin = s.status==="delivered" || s.status==="archived";
@@ -498,8 +560,7 @@ function card(s, idx, providers){
   const updated = detail
     ? `<div class="latest">
         <div class="latest-h">${checked?'<span class="fdot"></span>':""}<span class="latest-label">Latest</span>${checked?`<span class="latest-ago">${checked}</span>`:""}</div>
-        <div class="latest-ev">${escapeHtml(evPart)}</div>
-        ${locPart?`<div class="latest-loc">${escapeHtml(locPart)}</div>`:""}
+        <div class="latest-ev">${escapeHtml(evPart)}${locPart?` <span class="latest-loc">· ${escapeHtml(locPart)}</span>`:""}</div>
       </div>` : "";
   const archiveNote = s.status==="delivered" && s.delivered_at
     ? `<div class="meta">Archives in <b>${Math.max(0,Math.round(
@@ -530,7 +591,7 @@ function card(s, idx, providers){
         <span class="status s-${s.status}">${LABELS[s.status]||s.status}</span>
       </span>
     </div>
-    ${tn}${eta}${item}${ref}${updated}${archiveNote}${hint}
+    ${tn}${eta}${item}${updated}${archiveNote}${hint}
     ${stepper(s, advanced)}
     <div class="actions">${track}${restore}${archive}${del}</div>`;
   return el;
@@ -568,8 +629,12 @@ function render(data){
     app.innerHTML = `<div class="empty"><img class="emptyart" src="/assets/empty-state.png" alt="">No shipments yet.<br>Add a tracking number above, or wait for a shipping email.</div>`;
   if(active.length){ app.appendChild(section("Active", active.length));
     active.forEach(s=>app.appendChild(card(s, i++, providers))); }
-  if(delivered.length){ app.appendChild(section("Delivered", delivered.length));
-    delivered.forEach(s=>app.appendChild(card(s, i++, providers))); }
+  if(delivered.length){
+    const dd = document.createElement("details");
+    dd.innerHTML = `<summary><span class="chev">▶</span> Delivered (${delivered.length})</summary>`;
+    delivered.forEach(s=>dd.appendChild(card(s, i++, providers)));
+    app.appendChild(dd);
+  }
   if(archived.length){
     const d = document.createElement("details");
     d.innerHTML = `<summary><span class="chev">▶</span> Archived (${archived.length})</summary>`;
@@ -589,8 +654,11 @@ function render(data){
 
 document.addEventListener("click", async (ev)=>{
   const tnEl = ev.target.closest(".tn[data-tn]");
-  if(tnEl){ try{ await navigator.clipboard.writeText(tnEl.dataset.tn); toast("Tracking number copied"); }
-    catch(e){ toast(tnEl.dataset.tn); } return; }
+  if(tnEl){
+    const ok = await copyText(tnEl.dataset.tn);
+    toast(ok ? "Tracking number copied" : "Couldn't copy — number: " + tnEl.dataset.tn);
+    return;
+  }
   const btn = ev.target.closest("button[data-act]");
   if(btn){
     const {act, id} = btn.dataset;
@@ -633,13 +701,12 @@ $("#addform").addEventListener("submit", async (ev)=>{
     carrier: $("#f-carrier").value,
     tracking_number: tn,
     item_summary: $("#f-item").value.trim() || null,
-    eta: $("#f-eta").value || null,
   };
   const r = await fetch("/api/shipments", {method:"POST",
     headers:{"Content-Type":"application/json"}, body:JSON.stringify(payload)});
   const d = await r.json().catch(()=>({}));
   if(r.ok){ toast("Added"); $("#f-tn").value=""; $("#f-item").value="";
-    $("#f-eta").value=""; load(); }
+    $("#f-carrier").value="unknown"; manualCarrier=false; load(); }
   else toast(d.error || "Could not add");
 });
 
@@ -676,12 +743,23 @@ function renderTimeline(events){
   body.innerHTML = `<div class="timeline">${items}</div>`;
 }
 async function openSheet(id){
-  const s = SHIP_MAP[id]; if(!s) return;
+  let s = SHIP_MAP[id];
+  if(!s){
+    // The map can go stale after a failed auto-refresh; refetch once.
+    try{
+      const r = await fetch("/api/shipments");
+      if(r.ok){ render(await r.json()); s = SHIP_MAP[id]; }
+    }catch(e){}
+    if(!s){ toast("Couldn't open history — refresh and try again"); return; }
+  }
   const chip = $("#sheet-chip");
   chip.className = "chip " + (CHIPBG[s.carrier]||"c-generic");
   chip.querySelector("img").src = LOGOS[s.carrier]||"/assets/icons/package.svg";
   $("#sheet-carrier").textContent = s.carrier_label||s.carrier;
   $("#sheet-tn").textContent = s.tracking_number || "—";
+  const orf = $("#sheet-orderref");
+  orf.textContent = s.order_ref ? `Order ${s.order_ref}` : "";
+  orf.style.display = s.order_ref ? "" : "none";
   const st = $("#sheet-status");
   st.className = "status s-" + s.status;
   st.textContent = LABELS[s.status]||s.status;
@@ -704,8 +782,18 @@ sheetBackdrop.addEventListener("click", closeSheet);
 $("#sheet-close").addEventListener("click", closeSheet);
 document.addEventListener("keydown",(e)=>{ if(e.key==="Escape") closeSheet(); });
 
-$("#f-eta").addEventListener("change",(e)=>{
-  e.target.classList.toggle("has-value", !!e.target.value);
+// Carrier auto-detection from the tracking-number format (UPS 1Z…, USPS
+// 92/93/94/95…, FedEx 12/15-digit). A manual carrier choice wins.
+let manualCarrier=false;
+$("#f-carrier").addEventListener("change",()=>{ manualCarrier=true; });
+$("#f-tn").addEventListener("input",(e)=>{
+  if(manualCarrier) return;
+  const t=e.target.value.trim().toUpperCase();
+  let c="unknown";
+  if(/^1Z[A-Z0-9]{16}$/.test(t)) c="ups";
+  else if(/^(92|93|94|95)\d{16,20}$/.test(t)) c="usps";
+  else if(/^\d{12}$/.test(t)||/^\d{15}$/.test(t)) c="fedex";
+  if(c!=="unknown") $("#f-carrier").value=c;
 });
 applyTheme();
 $("#themebtn").addEventListener("click",()=>{

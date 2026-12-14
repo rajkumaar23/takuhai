@@ -12,17 +12,21 @@
 package mailbox
 
 import (
+	"context"
 	"crypto/tls"
 	"fmt"
 	"io"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/emersion/go-imap"
 	"github.com/emersion/go-imap/client"
 
+	"github.com/rajkumaar23/takuhai/internal/carriers"
 	"github.com/rajkumaar23/takuhai/internal/config"
 	"github.com/rajkumaar23/takuhai/internal/db"
+	"github.com/rajkumaar23/takuhai/internal/llm"
 	"github.com/rajkumaar23/takuhai/internal/parser"
 )
 
@@ -37,13 +41,19 @@ type Stats struct {
 
 // Poller runs IMAP polling passes against the database.
 type Poller struct {
-	cfg *config.Config
-	db  *db.DB
+	cfg    *config.Config
+	db     *db.DB
+	llm    *llm.Client     // nil when AI parsing is off
+	aiDone map[string]bool // message-IDs the model already parsed
 }
 
 // New builds a Poller.
 func New(cfg *config.Config, d *db.DB) *Poller {
-	return &Poller{cfg: cfg, db: d}
+	p := &Poller{cfg: cfg, db: d, aiDone: map[string]bool{}}
+	if cfg.LLMConfigured() {
+		p.llm = llm.New(cfg.LLMBaseURL, cfg.LLMModel, cfg.LLMKey)
+	}
+	return p
 }
 
 // PollOnce runs one polling pass. Never panics; failures are recorded in
@@ -104,9 +114,38 @@ func (p *Poller) PollOnce() Stats {
 			continue
 		}
 		stats.EmailsScanned++
-		facts := parser.ExtractFacts(parser.ParseMessage(raw))
+		parsed := parser.ParseMessage(raw)
+		facts := parser.ExtractFacts(parsed)
+		// AI fallback: regex found no tracking number but the mail looks
+		// shipping-related — let the model read it (body text + links).
+		if p.llm != nil && facts.TrackingNumber == "" &&
+			shippingLikely(parsed) && !p.aiDone[parsed.MessageID] {
+			if r := p.llm.ExtractShipment(context.Background(),
+				parsed.Subject, parsed.BodyText, parsed.Links); r != nil {
+				p.aiDone[parsed.MessageID] = true
+				slog.Info("poll: AI result", "subject", parsed.Subject,
+					"carrier", r.Carrier, "tn", r.TrackingNumber, "title", r.Title)
+				if r.TrackingNumber != "" {
+					facts.TrackingNumber = r.TrackingNumber
+					if r.Carrier != "" && r.Carrier != "unknown" {
+						facts.Carrier = r.Carrier
+						facts.CarrierLabel = carriers.LabelFor(r.Carrier)
+					}
+					if r.Title != "" && facts.ItemSummary == "" {
+						facts.ItemSummary = r.Title
+					}
+				}
+			}
+		}
 		if !parser.LooksLikeShipping(facts) {
 			stats.Skipped++
+			// Temporary diagnostic: surface why mail is dropped so we can see
+			// near-misses (e.g. a carrier email whose tracking number lives in
+			// a link instead of the visible text).
+			slog.Info("poll: skipped",
+				"from", facts.Sender, "subject", facts.Subject,
+				"carrier", facts.Carrier, "tn", facts.TrackingNumber,
+				"status", facts.Status)
 			continue
 		}
 		_, created, err := d.RecordEmail(toDBFact(facts))
@@ -133,6 +172,21 @@ func (p *Poller) PollOnce() Stats {
 		slog.Warn("poll: scan count bump failed", "err", err)
 	}
 	return stats
+}
+
+// shippingLikely is a permissive pre-filter: does this email look even
+// remotely shipping-related? The model does the real extraction; this only
+// keeps it away from obvious newsletters and verification codes.
+func shippingLikely(p parser.Parsed) bool {
+	text := strings.ToLower(p.Subject + " " + p.BodyText)
+	for _, kw := range []string{"shipped", "shipping", "delivery", "delivering",
+		"tracking", "package", "parcel", "order", "shipment", "carrier",
+		"ups", "fedex", "usps", "dhl"} {
+		if strings.Contains(text, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 // fetchRaw retrieves one message's full RFC822 bytes via BODY.PEEK[]

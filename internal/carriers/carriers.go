@@ -29,7 +29,9 @@ var All = []Carrier{
 		Domains: []string{"fedex.com", "fedex.ca", "fedex.co.uk", "fedex.de",
 			"fedex.fr", "fedex.com.au", "fedex.com.tr", "fedex.nl", "fedex.com.br"},
 		Brands: []string{"fedex"},
-		// 12 or 15 digit FedEx tracking numbers.
+		// 12 or 15 digit FedEx tracking numbers. Amazon order numbers are
+		// also 15 digits, but those mails are skipped at the sender
+		// (parser.isAmazonSender), so the pattern stays for real FedEx.
 		TNPATTERNS: []*regexp.Regexp{
 			regexp.MustCompile(`\b(\d{15})\b`),
 			regexp.MustCompile(`\b(\d{12})\b`),
@@ -51,9 +53,11 @@ var All = []Carrier{
 		Name: "usps", Label: "USPS",
 		Domains: []string{"usps.com"},
 		Brands:  []string{"usps", "united states postal"},
-		// 20-22 digits, usually starting 9400/9200/93/94/95.
+		// 20-22 digit USPS tracking numbers. They start with 9 (9400…,
+		// 9300…, 9234…); the old prefix list (9400|9200|93|94|95) missed
+		// 92xx numbers. Leading 9 + this length keeps false positives rare.
 		TNPATTERNS: []*regexp.Regexp{
-			regexp.MustCompile(`\b((?:9400|9200|93|94|95)\d{16,20})\b`),
+			regexp.MustCompile(`\b(9\d{19,21})\b`),
 		},
 		TrackURL: "https://tools.usps.com/go/TrackConfirmAction.action?tLabels={tn}",
 	},
@@ -68,6 +72,17 @@ var byDomain = func() map[string]*Carrier {
 	}
 	return m
 }()
+
+// LabelFor returns the display label for a carrier name ("UPS" for "ups"),
+// or "" when the name is unknown.
+func LabelFor(name string) string {
+	for _, c := range All {
+		if c.Name == name {
+			return c.Label
+		}
+	}
+	return ""
+}
 
 // ByDomain returns the carrier for a sender address, or nil. Suffix-matches
 // subdomains.

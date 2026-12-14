@@ -33,6 +33,7 @@ type Parsed struct {
 	Subject     string
 	DateISO     string // "" when unparseable
 	BodyText    string
+	Links       []string // href/src URLs from HTML parts (tracking links)
 }
 
 // Fact is the shipment fact set extracted from a parsed email.
@@ -377,10 +378,29 @@ func ParseMessage(raw []byte) Parsed {
 		body = string([]rune(body)[:200_000])
 	}
 	out.BodyText = body
+	if len(htmls) > 0 {
+		out.Links = extractLinks(strings.Join(htmls, "\n"))
+	}
 	return out
 }
 
 func runeLen(s string) int { return utf8.RuneCountInString(s) }
+
+var linkRe = regexp.MustCompile(`(?i)(?:href|src)\s*=\s*["']?([^"'\s>]+)`)
+
+// extractLinks pulls href/src attribute values out of HTML so tracking
+// numbers embedded in URLs stay available (stripHTML would drop them).
+func extractLinks(html string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, m := range linkRe.FindAllStringSubmatch(html, -1) {
+		if u := m[1]; u != "" && !seen[u] {
+			seen[u] = true
+			out = append(out, u)
+		}
+	}
+	return out
+}
 
 // --- fact extraction --------------------------------------------------------
 
@@ -452,6 +472,24 @@ func parseDateText(text, emailDateISO string) string {
 	return ""
 }
 
+// isAmazonSender reports whether the address is an Amazon mail domain.
+// Amazon is not a tracked carrier, and its 15-digit order numbers would
+// otherwise masquerade as FedEx tracking numbers, so Amazon mails are
+// skipped outright.
+func isAmazonSender(email string) bool {
+	e := strings.ToLower(strings.TrimSpace(email))
+	at := strings.LastIndex(e, "@")
+	if at < 0 {
+		return false
+	}
+	for _, part := range strings.Split(e[at+1:], ".") {
+		if part == "amazon" {
+			return true
+		}
+	}
+	return false
+}
+
 // ExtractFacts applies the carrier playbooks to a parsed email.
 func ExtractFacts(p Parsed) Fact {
 	f := Fact{
@@ -460,6 +498,10 @@ func ExtractFacts(p Parsed) Fact {
 		SenderEmail: p.SenderEmail,
 		Subject:     p.Subject,
 		EmailDate:   p.DateISO,
+	}
+	if isAmazonSender(p.SenderEmail) {
+		f.Carrier = "unknown"
+		return f
 	}
 	text := p.Subject + "\n" + p.BodyText
 	low := strings.ToLower(text)
@@ -524,12 +566,9 @@ func ExtractFacts(p Parsed) Fact {
 	return f
 }
 
-// LooksLikeShipping gates persistence: only emails that look like shipment
-// notifications are stored (a tracking number, or a known carrier with a
-// shipping status keyword).
+// LooksLikeShipping gates persistence: a shipment must carry a tracking
+// number. Blank-TN mail (USPS "your mail was delivered" notices, marketing)
+// cannot be tracked and only clutters the board, so it is not stored.
 func LooksLikeShipping(f Fact) bool {
-	if f.TrackingNumber != "" {
-		return true
-	}
-	return f.Carrier != "unknown" && f.Status != ""
+	return f.TrackingNumber != ""
 }

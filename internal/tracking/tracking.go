@@ -78,7 +78,8 @@ func MapStatusText(texts ...string) string {
 		return "out_for_delivery"
 	}
 	for _, k := range []string{"in transit", "departed", "arrived", "dispatched",
-		"processed", "sorted", "moving through", "en route"} {
+		"processed", "sorted", "moving through", "en route",
+		"we have your package", "preparing for delivery"} {
 		if strings.Contains(blob, k) {
 			return "in_transit"
 		}

@@ -2,10 +2,14 @@
 package tracking
 
 import (
+	"context"
 	"log/slog"
+	"strings"
+	"time"
 
 	"github.com/rajkumaar23/takuhai/internal/config"
 	"github.com/rajkumaar23/takuhai/internal/db"
+	"github.com/rajkumaar23/takuhai/internal/llm"
 )
 
 // PollStats counts one tracking pass.
@@ -23,6 +27,10 @@ func PollTracking(d *db.DB, cfg *config.Config) PollStats {
 	providers := ProvidersFor(cfg)
 	if len(providers) == 0 {
 		return stats
+	}
+	var llmClient *llm.Client
+	if cfg.LLMConfigured() {
+		llmClient = llm.New(cfg.LLMBaseURL, cfg.LLMModel, cfg.LLMKey)
 	}
 	rows, err := d.TrackingCandidates(cfg.ArchiveHours)
 	if err != nil {
@@ -54,6 +62,7 @@ func PollTracking(d *db.DB, cfg *config.Config) PollStats {
 				continue
 			}
 			stats.Checked++
+			res = refineStatus(res, llmClient, item)
 			changed, err := d.ApplyTracking(item.ID, res, item.Status)
 			if err != nil {
 				slog.Warn("apply tracking failed", "tn", item.TrackingNumber, "err", err)
@@ -65,4 +74,46 @@ func PollTracking(d *db.DB, cfg *config.Config) PollStats {
 		}
 	}
 	return stats
+}
+
+// refineStatus strengthens a provider result with the freshly parsed scan
+// history before it is applied. The status ladder is forward-only, so the
+// most advanced recognized scan wins; when no keyword recognizes anything,
+// the LLM (when configured) classifies the tracking text. Deterministic
+// keywords first — the ladder must stay predictable — with AI filling gaps.
+func refineStatus(res TrackingResult, llmClient *llm.Client, item db.TrackingCandidate) TrackingResult {
+	best, bestRank := res.Status, db.StatusRank(res.Status)
+	for _, ev := range res.Events {
+		if ev.Stage == "" && ev.Description == "" {
+			continue
+		}
+		if s := MapStatusText(ev.Stage, ev.Description); s != "" {
+			if r := db.StatusRank(s); r > bestRank {
+				best, bestRank = s, r
+			}
+		}
+	}
+	if best == "" && llmClient != nil && (len(res.Events) > 0 || res.Detail != "") {
+		lctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		scans := make([]string, 0, len(res.Events))
+		for _, ev := range res.Events {
+			parts := make([]string, 0, 3)
+			for _, p := range []string{ev.Stage, ev.Description, ev.Location} {
+				if t := strings.TrimSpace(p); t != "" {
+					parts = append(parts, t)
+				}
+			}
+			if len(parts) > 0 {
+				scans = append(scans, strings.Join(parts, " · ")+" ("+ev.At+")")
+			}
+		}
+		if s := llmClient.ClassifyStatus(lctx, item.Carrier, res.Detail, scans); s != "" {
+			slog.Info("tracking: LLM classified status",
+				"tn", item.TrackingNumber, "status", s)
+			best = s
+		}
+	}
+	res.Status = best
+	return res
 }

@@ -323,7 +323,7 @@
   .ev-count:hover{color:var(--blue);border-color:rgba(10,132,255,.4)}
   .ev-count svg{width:12px;height:12px}
   .sheet-backdrop{position:fixed;inset:0;z-index:40;background:rgba(0,0,0,.45);
-    backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);
+    backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);touch-action:none;
     opacity:0;pointer-events:none;transition:opacity .25s ease}
   .sheet-backdrop.open{opacity:1;pointer-events:auto}
   .sheet{position:fixed;left:0;right:0;bottom:0;z-index:41;max-height:80vh;
@@ -493,22 +493,23 @@ function ago(iso){
 function escapeHtml(x){ return String(x??"").replace(/[&<>"']/g,
   c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
 
-// copyText copies text to the clipboard: the async Clipboard API where it
-// works, with an execCommand fallback for iOS/WebKit focus quirks (the
-// Clipboard API rejects with "Document is not focused" exactly when people
-// tap this on phones).
-async function copyText(text){
-  if(navigator.clipboard && window.isSecureContext){
-    try{ await navigator.clipboard.writeText(text); return true; }
-    catch(e){ /* fall through to the fallback */ }
-  }
+// copyNow copies text SYNCHRONOUSLY inside the user gesture — the reliable
+// path on iOS/WebKit, where the async Clipboard API can reject ("Document is
+// not focused") or hang once the document focus state drifts (e.g. after the
+// history sheet opens and closes). The textarea stays in-viewport and
+// transparent: iOS refuses to copy from off-screen or hidden elements, and
+// readonly keeps the keyboard from flashing.
+function copyNow(text){
   try{
     const ta = document.createElement("textarea");
     ta.value = text;
     ta.setAttribute("readonly", "");
-    ta.style.cssText = "position:fixed;top:-1000px;left:0;opacity:0";
+    ta.style.cssText = "position:fixed;top:0;left:0;width:1em;height:1em;padding:0;" +
+      "border:none;outline:none;box-shadow:none;background:transparent;" +
+      "color:transparent;font-size:16px";
     document.body.appendChild(ta);
-    ta.focus(); ta.select();
+    ta.focus();
+    ta.select();
     try{ ta.setSelectionRange(0, text.length); }catch(e){}
     const ok = document.execCommand("copy");
     ta.remove();
@@ -655,8 +656,13 @@ function render(data){
 document.addEventListener("click", async (ev)=>{
   const tnEl = ev.target.closest(".tn[data-tn]");
   if(tnEl){
-    const ok = await copyText(tnEl.dataset.tn);
-    toast(ok ? "Tracking number copied" : "Couldn't copy — number: " + tnEl.dataset.tn);
+    // Synchronous in-gesture copy first; the async Clipboard API is only a
+    // backup (it can reject or hang once the focus state drifts).
+    let ok = copyNow(tnEl.dataset.tn);
+    if(!ok && navigator.clipboard && window.isSecureContext){
+      try{ await navigator.clipboard.writeText(tnEl.dataset.tn); ok = true; }catch(e){}
+    }
+    toast(ok ? "Tracking number copied" : "Couldn't copy — long-press the number to select it");
     return;
   }
   const btn = ev.target.closest("button[data-act]");
@@ -765,7 +771,6 @@ async function openSheet(id){
   st.textContent = LABELS[s.status]||s.status;
   $("#sheet-body").innerHTML = `<p class="empty">Loading history…</p>`;
   sheetBackdrop.classList.add("open"); sheetEl.classList.add("open");
-  document.body.style.overflow = "hidden";
   try{
     const r = await fetch(`/api/shipments/${id}/events`);
     const d = await r.json();
@@ -776,7 +781,6 @@ async function openSheet(id){
 }
 function closeSheet(){
   sheetBackdrop.classList.remove("open"); sheetEl.classList.remove("open");
-  document.body.style.overflow = "";
 }
 sheetBackdrop.addEventListener("click", closeSheet);
 $("#sheet-close").addEventListener("click", closeSheet);

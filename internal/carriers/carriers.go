@@ -1,0 +1,142 @@
+// Package carriers: sender domains, brand words, tracking-number patterns,
+// and tracking-page URL templates for the supported carriers.
+//
+// Detection priority: sender domain > brand word in subject/body > tracking
+// pattern. A shipment row is only created when a tracking number is found
+// (or the sender is a known carrier domain with a clear shipping status) —
+// this is what keeps ordinary mail out of the database.
+package carriers
+
+import (
+	"regexp"
+	"strings"
+)
+
+// Carrier is one supported carrier's detection + tracking metadata.
+type Carrier struct {
+	Name       string
+	Label      string
+	Domains    []string
+	Brands     []string
+	TNPATTERNS []*regexp.Regexp
+	TrackURL   string // template with {tn}
+}
+
+// All is the carrier registry (order = detection preference).
+var All = []Carrier{
+	{
+		Name: "fedex", Label: "FedEx",
+		Domains: []string{"fedex.com", "fedex.ca", "fedex.co.uk", "fedex.de",
+			"fedex.fr", "fedex.com.au", "fedex.com.tr", "fedex.nl", "fedex.com.br"},
+		Brands: []string{"fedex"},
+		// 12 or 15 digit FedEx tracking numbers.
+		TNPATTERNS: []*regexp.Regexp{
+			regexp.MustCompile(`\b(\d{15})\b`),
+			regexp.MustCompile(`\b(\d{12})\b`),
+		},
+		TrackURL: "https://www.fedex.com/fedextrack/?trknbr={tn}",
+	},
+	{
+		Name: "ups", Label: "UPS",
+		Domains: []string{"ups.com", "upsmail.com"},
+		Brands:  []string{"ups", "united parcel service"},
+		// 1Z################## (1Z + 16 alphanumerics) or 12-digit.
+		TNPATTERNS: []*regexp.Regexp{
+			regexp.MustCompile(`\b(1Z[A-Z0-9]{16})\b`),
+			regexp.MustCompile(`\b(\d{12})\b`),
+		},
+		TrackURL: "https://www.ups.com/track?tracknum={tn}",
+	},
+	{
+		Name: "usps", Label: "USPS",
+		Domains: []string{"usps.com"},
+		Brands:  []string{"usps", "united states postal"},
+		// 20-22 digits, usually starting 9400/9200/93/94/95.
+		TNPATTERNS: []*regexp.Regexp{
+			regexp.MustCompile(`\b((?:9400|9200|93|94|95)\d{16,20})\b`),
+		},
+		TrackURL: "https://tools.usps.com/go/TrackConfirmAction.action?tLabels={tn}",
+	},
+}
+
+var byDomain = func() map[string]*Carrier {
+	m := map[string]*Carrier{}
+	for i := range All {
+		for _, d := range All[i].Domains {
+			m[d] = &All[i]
+		}
+	}
+	return m
+}()
+
+// ByDomain returns the carrier for a sender address, or nil. Suffix-matches
+// subdomains.
+func ByDomain(senderEmail string) *Carrier {
+	addr := strings.ToLower(strings.TrimSpace(senderEmail))
+	at := strings.LastIndex(addr, "@")
+	if at < 0 {
+		return nil
+	}
+	domain := strings.TrimRight(addr[at+1:], "> ")
+	if c, ok := byDomain[domain]; ok {
+		return c
+	}
+	for d, c := range byDomain {
+		if strings.HasSuffix(domain, "."+d) {
+			return c
+		}
+	}
+	return nil
+}
+
+// ByBrand returns the carrier whose brand word appears in the text
+// (already lowercased).
+func ByBrand(text string) *Carrier {
+	for i := range All {
+		for _, b := range All[i].Brands {
+			if regexp.MustCompile(`\b` + regexp.QuoteMeta(b) + `\b`).MatchString(text) {
+				return &All[i]
+			}
+		}
+	}
+	return nil
+}
+
+// FindTrackingNumber returns the first tracking-number-looking token. When
+// carrier is given, only that carrier's patterns are tried first, then all
+// carriers' patterns as fallback. Returns ("", nil) when nothing matches.
+func FindTrackingNumber(text string, carrier *Carrier) (string, *Carrier) {
+	if text == "" {
+		return "", nil
+	}
+	order := make([]*Carrier, 0, len(All)+1)
+	if carrier != nil {
+		order = append(order, carrier)
+	}
+	for i := range All {
+		if carrier == nil || &All[i] != carrier {
+			order = append(order, &All[i])
+		}
+	}
+	for _, c := range order {
+		if c == nil {
+			continue
+		}
+		for _, pat := range c.TNPATTERNS {
+			if m := pat.FindStringSubmatch(text); m != nil {
+				return m[1], c
+			}
+		}
+	}
+	return "", nil
+}
+
+// TrackURL renders the carrier's public tracking-page URL for a number.
+func TrackURL(carrierName, trackingNumber string) string {
+	for i := range All {
+		if All[i].Name == carrierName {
+			return strings.ReplaceAll(All[i].TrackURL, "{tn}", trackingNumber)
+		}
+	}
+	return ""
+}

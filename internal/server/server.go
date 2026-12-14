@@ -1,0 +1,368 @@
+// Package server: tiny HTTP server — JSON API + static single-page UI.
+package server
+
+import (
+	"encoding/json"
+	"io"
+	"mime"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"github.com/rajkumaar23/takuhai/internal/carriers"
+	"github.com/rajkumaar23/takuhai/internal/config"
+	"github.com/rajkumaar23/takuhai/internal/db"
+)
+
+const maxBody = 64 << 10 // 64 KiB
+
+// Server wires the HTTP handlers to the database, config, and web assets.
+type Server struct {
+	cfg         *config.Config
+	db          *db.DB
+	webDir      string
+	pollTrigger chan struct{}
+}
+
+// New builds a Server. pollTrigger is signaled (non-blocking) by POST
+// /api/poll to wake the IMAP worker immediately.
+func New(cfg *config.Config, d *db.DB, webDir string, pollTrigger chan struct{}) *Server {
+	return &Server{cfg: cfg, db: d, webDir: webDir, pollTrigger: pollTrigger}
+}
+
+// Handler returns the root HTTP handler.
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/health", s.health)
+	mux.HandleFunc("GET /api/shipments", s.listShipments)
+	mux.HandleFunc("POST /api/shipments", s.addShipment)
+	mux.HandleFunc("GET /api/status", s.status)
+	mux.HandleFunc("GET /api/shipments/{id}/events", s.getEvents)
+	mux.HandleFunc("POST /api/shipments/{id}/events", s.addEvents)
+	mux.HandleFunc("POST /api/shipments/{id}/restore", s.restore)
+	mux.HandleFunc("POST /api/shipments/{id}/archive", s.archive)
+	mux.HandleFunc("POST /api/shipments/{id}/delete", s.delete)
+	mux.HandleFunc("GET /api/carriers", s.carriers)
+	mux.HandleFunc("POST /api/poll", s.poll)
+	mux.HandleFunc("/", s.static)
+	return mux
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func (s *Server) health(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// shipmentOut is a Shipment plus the server-computed track_url + event_count.
+type shipmentOut struct {
+	db.Shipment
+	TrackURL   *string `json:"track_url"`
+	EventCount int     `json:"event_count"`
+}
+
+type syncOut struct {
+	LastSyncDate   *string `json:"last_sync_date"`
+	LastPollAt     *string `json:"last_poll_at"`
+	LastPollError  *string `json:"last_poll_error"`
+	EmailsScanned  int     `json:"emails_scanned"`
+	ShipmentsFound int     `json:"shipments_found"`
+}
+
+func (s *Server) listShipments(w http.ResponseWriter, r *http.Request) {
+	shipments, err := s.db.ListShipments()
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	evCounts, err := s.db.EventCounts()
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	state, err := s.db.GetSyncState("default")
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	out := make([]shipmentOut, 0, len(shipments))
+	counts := map[string]int{}
+	for _, sh := range shipments {
+		var trackURL *string
+		if sh.TrackingNumber != nil && *sh.TrackingNumber != "" {
+			if u := carriers.TrackURL(sh.Carrier, *sh.TrackingNumber); u != "" {
+				trackURL = &u
+			}
+		}
+		out = append(out, shipmentOut{
+			Shipment: sh, TrackURL: trackURL, EventCount: evCounts[sh.ID],
+		})
+		counts[sh.Status]++
+	}
+	writeJSON(w, 200, map[string]any{
+		"shipments": out,
+		"counts":    counts,
+		"sync": syncOut{
+			LastSyncDate: state.LastSyncDate, LastPollAt: state.LastPollAt,
+			LastPollError: state.LastPollError,
+			EmailsScanned: state.EmailsScanned, ShipmentsFound: state.ShipmentsFound,
+		},
+		"config": s.cfg.SafeDict(),
+	})
+}
+
+func (s *Server) addShipment(w http.ResponseWriter, r *http.Request) {
+	body, ok := readBody(w, r)
+	if !ok {
+		return
+	}
+	var data struct {
+		Carrier        string `json:"carrier"`
+		TrackingNumber string `json:"tracking_number"`
+		OrderRef       string `json:"order_ref"`
+		ItemSummary    string `json:"item_summary"`
+		ETA            string `json:"eta"`
+	}
+	if len(strings.TrimSpace(string(body))) > 0 {
+		if err := json.Unmarshal(body, &data); err != nil {
+			writeJSON(w, 400, map[string]any{"ok": false, "error": "invalid JSON"})
+			return
+		}
+	}
+	carrier := data.Carrier
+	if carrier == "" {
+		carrier = "unknown"
+	}
+	sid, errMsg, err := s.db.AddShipmentManual(carrier, data.TrackingNumber,
+		strings.TrimSpace(data.OrderRef), strings.TrimSpace(data.ItemSummary),
+		strings.TrimSpace(data.ETA))
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if errMsg != "" {
+		writeJSON(w, 409, map[string]any{"ok": false, "error": errMsg})
+		return
+	}
+	writeJSON(w, 201, map[string]any{"ok": true, "shipment_id": sid})
+}
+
+func (s *Server) status(w http.ResponseWriter, r *http.Request) {
+	state, err := s.db.GetSyncState("default")
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"ok": true,
+		"sync": syncOut{
+			LastSyncDate: state.LastSyncDate, LastPollAt: state.LastPollAt,
+			LastPollError: state.LastPollError,
+			EmailsScanned: state.EmailsScanned, ShipmentsFound: state.ShipmentsFound,
+		},
+		"config": s.cfg.SafeDict(),
+	})
+}
+
+func (s *Server) getEvents(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	events, err := s.db.ListTrackingEvents(id)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if events == nil {
+		events = []db.TrackingEvent{}
+	}
+	writeJSON(w, 200, map[string]any{"events": events})
+}
+
+func (s *Server) addEvents(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	body, ok := readBody(w, r)
+	if !ok {
+		return
+	}
+	var data struct {
+		Events []struct {
+			At          string `json:"at"`
+			Stage       string `json:"stage"`
+			Description string `json:"description"`
+			Location    string `json:"location"`
+		} `json:"events"`
+		Source string `json:"source"`
+		Status string `json:"status"`
+		Detail string `json:"detail"`
+	}
+	if err := json.Unmarshal(body, &data); err != nil {
+		writeErr(w, 400, "invalid JSON")
+		return
+	}
+	if len(data.Events) == 0 {
+		writeErr(w, 400, "events array required")
+		return
+	}
+	source := data.Source
+	if source == "" {
+		source = "manual"
+	}
+	if len(source) > 40 {
+		source = source[:40]
+	}
+	events := make([]db.TrackingEventIn, 0, len(data.Events))
+	for _, e := range data.Events {
+		events = append(events, db.TrackingEventIn{
+			At: e.At, Stage: e.Stage, Description: e.Description, Location: e.Location,
+		})
+	}
+	recorded, found, err := s.db.InjectEvents(id, events, source, data.Status, data.Detail)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if !found {
+		writeErr(w, 404, "shipment not found")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "recorded": recorded})
+}
+
+func (s *Server) restore(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	okFlag, err := s.db.Restore(id)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	status := 200
+	if !okFlag {
+		status = 404
+	}
+	writeJSON(w, status, map[string]any{"ok": okFlag})
+}
+
+func (s *Server) archive(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	okFlag, err := s.db.ArchiveShipment(id)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	status := 200
+	if !okFlag {
+		status = 404
+	}
+	writeJSON(w, status, map[string]any{"ok": okFlag})
+}
+
+func (s *Server) delete(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	okFlag, err := s.db.DeleteShipment(id)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	status := 200
+	if !okFlag {
+		status = 404
+	}
+	writeJSON(w, status, map[string]any{"ok": okFlag})
+}
+
+func (s *Server) carriers(w http.ResponseWriter, r *http.Request) {
+	list := make([]map[string]string, 0, len(carriers.All))
+	for _, c := range carriers.All {
+		list = append(list, map[string]string{"name": c.Name, "label": c.Label})
+	}
+	writeJSON(w, 200, map[string]any{"carriers": list})
+}
+
+func (s *Server) poll(w http.ResponseWriter, r *http.Request) {
+	select {
+	case s.pollTrigger <- struct{}{}:
+	default: // a poll is already pending
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "triggered": true})
+}
+
+func (s *Server) static(w http.ResponseWriter, r *http.Request) {
+	path := r.URL.Path
+	if path == "/" {
+		path = "/index.html"
+	}
+	full := filepath.Join(s.webDir, filepath.Clean(path))
+	if !strings.HasPrefix(full, filepath.Clean(s.webDir)+string(os.PathSeparator)) &&
+		full != filepath.Clean(s.webDir) {
+		writeErr(w, 404, "not found")
+		return
+	}
+	info, err := os.Stat(full)
+	if err != nil || info.IsDir() {
+		writeErr(w, 404, "not found")
+		return
+	}
+	ctype := mime.TypeByExtension(filepath.Ext(full))
+	if ctype == "" {
+		ctype = "application/octet-stream"
+	}
+	if ctype == "application/octet-stream" {
+		ctype = "text/plain; charset=utf-8"
+	}
+	body, err := os.ReadFile(full)
+	if err != nil {
+		writeErr(w, 404, "not found")
+		return
+	}
+	w.Header().Set("Content-Type", ctype)
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(200)
+	_, _ = w.Write(body)
+}
+
+func pathID(w http.ResponseWriter, r *http.Request) (int64, bool) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeErr(w, 404, "not found")
+		return 0, false
+	}
+	return id, true
+}
+
+func readBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
+	if err != nil {
+		writeErr(w, 400, "invalid JSON")
+		return nil, false
+	}
+	if len(body) > maxBody {
+		writeErr(w, 413, "body too large")
+		return nil, false
+	}
+	return body, true
+}

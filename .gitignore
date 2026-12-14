@@ -1,0 +1,15 @@
+# Compiled binaries
+/takuhai
+/dist/
+
+# Local database + runtime state
+*.db
+*.db-wal
+*.db-shm
+/data/
+
+# OS / editor noise
+.DS_Store
+*.swp
+.idea/
+.vscode/

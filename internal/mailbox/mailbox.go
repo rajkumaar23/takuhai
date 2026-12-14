@@ -120,8 +120,14 @@ func (p *Poller) PollOnce() Stats {
 		// shipping-related — let the model read it (body text + links).
 		if p.llm != nil && facts.TrackingNumber == "" &&
 			shippingLikely(parsed) && !p.aiDone[parsed.MessageID] {
+			// Give the model every visible text: the plain part can omit
+			// content the HTML part carries (tracking numbers included).
+			aiBody := parsed.BodyText
+			if parsed.BodyHTML != "" && parsed.BodyHTML != parsed.BodyText {
+				aiBody = parsed.BodyText + "\n" + parsed.BodyHTML
+			}
 			if r := p.llm.ExtractShipment(context.Background(),
-				parsed.Subject, parsed.BodyText, parsed.Links); r != nil {
+				parsed.Subject, aiBody, parsed.Links); r != nil {
 				p.aiDone[parsed.MessageID] = true
 				slog.Info("poll: AI result", "subject", parsed.Subject,
 					"carrier", r.Carrier, "tn", r.TrackingNumber, "title", r.Title)
@@ -139,9 +145,7 @@ func (p *Poller) PollOnce() Stats {
 		}
 		if !parser.LooksLikeShipping(facts) {
 			stats.Skipped++
-			// Temporary diagnostic: surface why mail is dropped so we can see
-			// near-misses (e.g. a carrier email whose tracking number lives in
-			// a link instead of the visible text).
+			// Surface why mail is dropped so near-misses stay visible.
 			slog.Info("poll: skipped",
 				"from", facts.Sender, "subject", facts.Subject,
 				"carrier", facts.Carrier, "tn", facts.TrackingNumber,

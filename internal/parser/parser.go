@@ -33,6 +33,7 @@ type Parsed struct {
 	Subject     string
 	DateISO     string // "" when unparseable
 	BodyText    string
+	BodyHTML    string   // HTML-stripped visible text (the plain part can omit it)
 	Links       []string // href/src URLs from HTML parts (tracking links)
 }
 
@@ -379,7 +380,9 @@ func ParseMessage(raw []byte) Parsed {
 	}
 	out.BodyText = body
 	if len(htmls) > 0 {
-		out.Links = extractLinks(strings.Join(htmls, "\n"))
+		joined := strings.Join(htmls, "\n")
+		out.Links = extractLinks(joined)
+		out.BodyHTML = stripHTML(joined)
 	}
 	return out
 }

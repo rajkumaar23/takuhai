@@ -8,6 +8,7 @@
 package carriers
 
 import (
+	"net/url"
 	"regexp"
 	"strings"
 )
@@ -29,9 +30,9 @@ var All = []Carrier{
 		Domains: []string{"fedex.com", "fedex.ca", "fedex.co.uk", "fedex.de",
 			"fedex.fr", "fedex.com.au", "fedex.com.tr", "fedex.nl", "fedex.com.br"},
 		Brands: []string{"fedex"},
-		// 12 or 15 digit FedEx tracking numbers. Amazon order numbers are
-		// also 15 digits, but those mails are skipped at the sender
-		// (parser.isAmazonSender), so the pattern stays for real FedEx.
+		// 12 or 15 digit FedEx tracking numbers. Marketplace order numbers
+		// that happen to match can't leak in: those mails aren'
+		// carrier-associated, so no FedEx pattern is run over their text.
 		TNPATTERNS: []*regexp.Regexp{
 			regexp.MustCompile(`\b(\d{15})\b`),
 			regexp.MustCompile(`\b(\d{12})\b`),
@@ -149,6 +150,49 @@ func FindTrackingNumber(text string, carrier *Carrier) (string, *Carrier) {
 		}
 		for _, pat := range c.TNPATTERNS {
 			if m := pat.FindStringSubmatch(text); m != nil {
+				return m[1], c
+			}
+		}
+	}
+	return "", nil
+}
+
+// ByURLDomain returns the carrier whose domain hosts the URL, or nil.
+// Tracking links live on the carrier's own domain (www.fedex.com,
+// tools.usps.com, t.ontrac.com), so a URL's host identifies the carrier —
+// and, crucially, a number only counts as a tracking number when it rides
+// in one of these URLs.
+func ByURLDomain(rawURL string) *Carrier {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return nil
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return nil
+	}
+	for i := range All {
+		for _, d := range All[i].Domains {
+			if host == d || strings.HasSuffix(host, "."+d) {
+				return &All[i]
+			}
+		}
+	}
+	return nil
+}
+
+// FindInURLs scans the email's URLs for tracking numbers riding on a
+// carrier's own domain. This is the precision gate: order/item IDs from
+// marketplaces and invoices never qualify, because their URLs aren't on a
+// carrier domain. Returns the TN and the hosting carrier.
+func FindInURLs(urls []string) (string, *Carrier) {
+	for _, u := range urls {
+		c := ByURLDomain(u)
+		if c == nil {
+			continue
+		}
+		for _, pat := range c.TNPATTERNS {
+			if m := pat.FindStringSubmatch(u); m != nil {
 				return m[1], c
 			}
 		}

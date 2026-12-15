@@ -475,40 +475,15 @@ func parseDateText(text, emailDateISO string) string {
 	return ""
 }
 
-// isAmazonSender reports whether the address is an Amazon mail domain.
-// Amazon is not a tracked carrier, and its 15-digit order numbers would
-// otherwise masquerade as FedEx tracking numbers, so Amazon mails are
-// skipped outright.
-func isAmazonSender(email string) bool {
-	e := strings.ToLower(strings.TrimSpace(email))
-	at := strings.LastIndex(e, "@")
-	if at < 0 {
-		return false
-	}
-	for _, part := range strings.Split(e[at+1:], ".") {
-		if part == "amazon" {
-			return true
-		}
-	}
-	return false
-}
+// urlRe finds http(s) URLs in plain-text bodies.
+var urlRe = regexp.MustCompile(`https?://[^\s<>"']+`)
 
-// isEbaySender reports whether the address is an eBay mail domain. Like
-// Amazon, eBay is not a tracked carrier, and its order/item numbers would
-// otherwise masquerade as carrier tracking numbers, so eBay mails are
-// skipped outright.
-func isEbaySender(email string) bool {
-	e := strings.ToLower(strings.TrimSpace(email))
-	at := strings.LastIndex(e, "@")
-	if at < 0 {
-		return false
-	}
-	for _, part := range strings.Split(e[at+1:], ".") {
-		if part == "ebay" {
-			return true
-		}
-	}
-	return false
+// allURLs collects the email's URLs: the HTML href/src links plus any
+// http(s) URLs appearing in the plain-text body.
+func allURLs(p Parsed) []string {
+	urls := append([]string{}, p.Links...)
+	urls = append(urls, urlRe.FindAllString(p.BodyText, -1)...)
+	return urls
 }
 
 // ExtractFacts applies the carrier playbooks to a parsed email.
@@ -520,35 +495,22 @@ func ExtractFacts(p Parsed) Fact {
 		Subject:     p.Subject,
 		EmailDate:   p.DateISO,
 	}
-	if isAmazonSender(p.SenderEmail) || isEbaySender(p.SenderEmail) {
-		f.Carrier = "unknown"
-		return f
-	}
 	text := p.Subject + "\n" + p.BodyText
-	low := strings.ToLower(text)
 
+	// A tracking number only counts when the email is carrier-associated:
+	// either it rides in a URL on a carrier's own domain (highest
+	// confidence — the carrier comes from that domain), or the sender is a
+	// carrier, whose prose numbers are legitimate. Everything else —
+	// marketplaces, invoices, stray digits — extracts no number here and
+	// falls through to the AI extractor in the mailbox layer, which reads
+	// the whole email. That keeps order IDs out with no retailer
+	// blocklists.
 	carrier := carriers.ByDomain(p.SenderEmail)
-	if carrier == nil {
-		carrier = carriers.ByBrand(low)
-	}
-
-	// Tracking number: known-carrier mail searches that carrier's patterns
-	// (then all, as fallback). Unknown senders only get a TN search when the
-	// mail signals shipment context, so ordinary digits in invoices never
-	// become shipments.
-	var tn string
-	var tnCarrier *carriers.Carrier
-	statusProbe := detectStatus(p.Subject, p.BodyText)
-	switch {
-	case carrier != nil:
-		tn, tnCarrier = carriers.FindTrackingNumber(text, carrier)
-	case statusProbe != "":
-		tn, tnCarrier = carriers.FindTrackingNumber(text, nil)
-	case regexp.MustCompile(`\btracking\b`).MatchString(low):
-		tn, tnCarrier = carriers.FindTrackingNumber(text, nil)
-	}
-	if carrier == nil && tnCarrier != nil {
-		carrier = tnCarrier
+	tn, urlCarrier := carriers.FindInURLs(allURLs(p))
+	if tn != "" {
+		carrier = urlCarrier
+	} else if carrier != nil {
+		tn, _ = carriers.FindTrackingNumber(text, carrier)
 	}
 
 	f.Carrier = "unknown"

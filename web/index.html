@@ -204,7 +204,7 @@
   }
 
   /* ---------- Shipment cards ---------- */
-  .card{padding:16px 16px 14px;margin-bottom:12px;position:relative;overflow:hidden}
+  .card{padding:16px 16px 14px;margin-bottom:12px;position:relative;overflow:hidden;cursor:pointer}
   .row1{display:flex;align-items:center;gap:9px}
   .carrier{display:flex;align-items:center;gap:9px;font-size:16px;font-weight:600;letter-spacing:-.01em}
   .chip{width:26px;height:26px;border-radius:8px;display:grid;place-items:center;flex:none;
@@ -291,6 +291,18 @@
     color:var(--tertiary)}
   details[open] summary .chev{transform:rotate(90deg)}
   details .card{margin-top:10px}
+  /* Cards are click-to-open; lay them out in columns when there is room. */
+  .card-grid{display:grid;gap:12px;grid-template-columns:1fr}
+  @media (min-width:900px){
+    main{max-width:1000px}
+    header{max-width:1000px}
+    .card-grid{grid-template-columns:repeat(2,1fr)}
+  }
+  @media (min-width:1250px){
+    main{max-width:1300px}
+    header{max-width:1300px}
+    .card-grid{grid-template-columns:repeat(3,1fr)}
+  }
 
   /* ---------- Toast ---------- */
   #toast{
@@ -626,20 +638,25 @@ function render(data){
     return h;
   };
   let i = 0;
+  const grid = (items) => {
+    const g = document.createElement("div"); g.className = "card-grid";
+    items.forEach(s=>g.appendChild(card(s, i++, providers)));
+    return g;
+  };
   if(!active.length && !delivered.length && !archived.length)
     app.innerHTML = `<div class="empty"><img class="emptyart" src="/assets/empty-state.png" alt="">No shipments yet.<br>Add a tracking number above, or wait for a shipping email.</div>`;
   if(active.length){ app.appendChild(section("Active", active.length));
-    active.forEach(s=>app.appendChild(card(s, i++, providers))); }
+    app.appendChild(grid(active)); }
   if(delivered.length){
     const dd = document.createElement("details");
     dd.innerHTML = `<summary><span class="chev">▶</span> Delivered (${delivered.length})</summary>`;
-    delivered.forEach(s=>dd.appendChild(card(s, i++, providers)));
+    dd.appendChild(grid(delivered));
     app.appendChild(dd);
   }
   if(archived.length){
     const d = document.createElement("details");
     d.innerHTML = `<summary><span class="chev">▶</span> Archived (${archived.length})</summary>`;
-    archived.forEach(s=>d.appendChild(card(s, i++, providers)));
+    d.appendChild(grid(archived));
     app.appendChild(d);
   }
 

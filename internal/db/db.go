@@ -986,3 +986,11 @@ var corruptDescMarkers = []string{
 	"Received a text", "Notify Me", "Change My Delivery", "File a Claim",
 	"Tips to Avoid", "Tracking number copied",
 }
+
+// UpdateItemSummary sets a shipment's user-supplied "what is it" label.
+// An empty string clears it. Returns an error only on a write failure.
+func (d *DB) UpdateItemSummary(shipmentID int64, itemSummary string) error {
+	_, err := d.sql.Exec("UPDATE shipments SET item_summary = ? WHERE id = ?",
+		nullIfEmpty(strings.TrimSpace(itemSummary)), shipmentID)
+	return err
+}

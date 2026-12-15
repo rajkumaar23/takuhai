@@ -540,12 +540,10 @@ func ExtractFacts(p Parsed) Fact {
 		if runeLen(f.ItemSummary) > 120 {
 			f.ItemSummary = string([]rune(f.ItemSummary)[:120])
 		}
-	} else if p.Subject != "" {
-		f.ItemSummary = p.Subject
-		if runeLen(f.ItemSummary) > 120 {
-			f.ItemSummary = string([]rune(f.ItemSummary)[:120])
-		}
 	}
+	// No subject fallback: the subject is "Expected Delivery by ..." noise,
+	// not the item. ItemSummary stays empty unless a real item is found
+	// (item:/product: line, the AI title, or a manual annotation).
 	return f
 }
 

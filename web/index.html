@@ -232,6 +232,11 @@
   .tn small{color:var(--tertiary);font-family:inherit;font-size:10.5px;margin-left:7px;letter-spacing:0}
   .meta{font-size:13px;color:var(--secondary);margin-top:6px;letter-spacing:-.005em}
   .meta b{color:var(--label);font-weight:600}
+  .item-annot{cursor:pointer;border-radius:6px;margin:-1px -4px;padding:1px 4px;transition:background .15s}
+  .item-annot:hover{background:var(--glass-fill)}
+  .item-add{color:var(--tertiary);font-style:italic}
+  .item-edit{font:inherit;font-size:13px;color:var(--label);background:var(--glass-fill);
+    border:0.5px solid var(--blue);border-radius:6px;padding:2px 6px;width:100%;outline:none}
   .latest{margin-top:8px}
   .latest-h{display:flex;align-items:center;gap:6px}
   .latest-label{font-size:10.5px;font-weight:600;letter-spacing:.07em;text-transform:uppercase;color:var(--tertiary)}
@@ -529,6 +534,42 @@ function copyNow(text){
   }catch(e){ return false; }
 }
 
+// startItemEdit turns a card's "what is it" line into an inline input; Enter
+// or blur saves it via the API, Escape cancels.
+function startItemEdit(el){
+  if(el.dataset.editing==="1") return;
+  el.dataset.editing="1";
+  const id = el.dataset.id;
+  const input = document.createElement("input");
+  input.className = "item-edit";
+  input.value = el.dataset.value || "";
+  input.placeholder = "What is it?";
+  el.textContent = "";
+  el.appendChild(input);
+  input.focus();
+  input.select();
+  let settled = false;
+  const finish = async (save)=>{
+    if(settled) return; settled = true;
+    if(save){
+      const val = input.value.trim();
+      try{
+        const r = await fetch(`/api/shipments/${id}/item`, {
+          method:"POST", headers:{"Content-Type":"application/json"},
+          body: JSON.stringify({item_summary: val})});
+        toast(r.ok ? (val ? "Item updated" : "Item cleared") : "Update failed");
+      }catch(e){ toast("Update failed"); }
+    }
+    el.dataset.editing="";
+    load();
+  };
+  input.addEventListener("keydown",(e)=>{
+    if(e.key==="Enter"){ e.preventDefault(); finish(true); }
+    else if(e.key==="Escape"){ e.preventDefault(); finish(false); }
+  });
+  input.addEventListener("blur",()=>finish(true));
+}
+
 function stepper(s, advanced){
   const stage = STAGE[s.status] ?? 0;
   const fin = s.status==="delivered" || s.status==="archived";
@@ -560,7 +601,7 @@ function card(s, idx, providers){
   if(advanced) el.classList.add("just-advanced");
 
   const eta = s.eta ? `<div class="meta">ETA <b>${fmtDate(s.eta)}</b></div>` : "";
-  const item = s.item_summary ? `<div class="meta">${escapeHtml(s.item_summary)}</div>` : "";
+  const item = `<div class="meta item-annot" data-id="${s.id}" data-value="${escapeHtml(s.item_summary||"")}" title="${s.item_summary?"Click to edit":"Click to add"}">${s.item_summary?escapeHtml(s.item_summary):'<span class="item-add">+ what is it?</span>'}</div>`;
   const ref = s.order_ref ? `<div class="meta">Order <b>${escapeHtml(s.order_ref)}</b></div>` : "";
   const tn = s.tracking_number
     ? `<div class="tn" data-tn="${escapeHtml(s.tracking_number)}">${escapeHtml(s.tracking_number)}<small>tap to copy</small></div>`
@@ -682,6 +723,11 @@ document.addEventListener("click", async (ev)=>{
     toast(ok ? "Tracking number copied" : "Couldn't copy — long-press the number to select it");
     return;
   }
+  const annotEl = ev.target.closest(".item-annot");
+  if(annotEl){
+    startItemEdit(annotEl);
+    return;
+  }
   const btn = ev.target.closest("button[data-act]");
   if(btn){
     const {act, id} = btn.dataset;
@@ -701,7 +747,7 @@ document.addEventListener("click", async (ev)=>{
     return;
   }
   const cardEl = ev.target.closest(".card");
-  if(cardEl && cardEl.dataset.id && !ev.target.closest("button, a, .tn")){
+  if(cardEl && cardEl.dataset.id && !ev.target.closest("button, a, .tn, .item-annot")){
     openSheet(Number(cardEl.dataset.id));
   }
 });

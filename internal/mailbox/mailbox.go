@@ -116,9 +116,11 @@ func (p *Poller) PollOnce() Stats {
 		stats.EmailsScanned++
 		parsed := parser.ParseMessage(raw)
 		facts := parser.ExtractFacts(parsed)
-		// AI fallback: regex found no tracking number but the mail looks
-		// shipping-related — let the model read it (body text + links).
-		if p.llm != nil && facts.TrackingNumber == "" &&
+		// AI fallback: let the model read the email when the regex found no
+		// tracking number OR no item name. It fills the tracking number only
+		// when absent (never overwriting the regex's), and the item title
+		// whenever the email states one.
+		if p.llm != nil && (facts.TrackingNumber == "" || facts.ItemSummary == "") &&
 			shippingLikely(parsed) && !p.aiDone[parsed.MessageID] {
 			// Give the model every visible text: the plain part can omit
 			// content the HTML part carries (tracking numbers included).
@@ -131,15 +133,15 @@ func (p *Poller) PollOnce() Stats {
 				p.aiDone[parsed.MessageID] = true
 				slog.Info("poll: AI result", "subject", parsed.Subject,
 					"carrier", r.Carrier, "tn", r.TrackingNumber, "title", r.Title)
-				if r.TrackingNumber != "" {
+				if r.TrackingNumber != "" && facts.TrackingNumber == "" {
 					facts.TrackingNumber = r.TrackingNumber
 					if r.Carrier != "" && r.Carrier != "unknown" {
 						facts.Carrier = r.Carrier
 						facts.CarrierLabel = carriers.LabelFor(r.Carrier)
 					}
-					if r.Title != "" && facts.ItemSummary == "" {
-						facts.ItemSummary = r.Title
-					}
+				}
+				if r.Title != "" && facts.ItemSummary == "" {
+					facts.ItemSummary = r.Title
 				}
 			}
 		}

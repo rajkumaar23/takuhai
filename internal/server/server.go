@@ -44,6 +44,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/shipments/{id}/restore", s.restore)
 	mux.HandleFunc("POST /api/shipments/{id}/archive", s.archive)
 	mux.HandleFunc("POST /api/shipments/{id}/delete", s.delete)
+	mux.HandleFunc("POST /api/shipments/{id}/item", s.updateItem)
 	mux.HandleFunc("GET /api/carriers", s.carriers)
 	mux.HandleFunc("POST /api/poll", s.poll)
 	mux.HandleFunc("/", s.static)
@@ -293,6 +294,30 @@ func (s *Server) delete(w http.ResponseWriter, r *http.Request) {
 		status = 404
 	}
 	writeJSON(w, status, map[string]any{"ok": okFlag})
+}
+
+// updateItem sets a shipment's user-supplied "what is it" label (annotation).
+func (s *Server) updateItem(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	body, ok := readBody(w, r)
+	if !ok {
+		return
+	}
+	var data struct {
+		ItemSummary string `json:"item_summary"`
+	}
+	if err := json.Unmarshal(body, &data); err != nil {
+		writeJSON(w, 400, map[string]string{"error": "invalid JSON"})
+		return
+	}
+	if err := s.db.UpdateItemSummary(id, data.ItemSummary); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
 func (s *Server) carriers(w http.ResponseWriter, r *http.Request) {

@@ -282,6 +282,12 @@ func htmlUnescape(s string) string {
 			return "'"
 		case strings.EqualFold(body, "nbsp"):
 			return " "
+		case strings.EqualFold(body, "zwnj"):
+			return "\u200c"
+		case strings.EqualFold(body, "zwj"):
+			return "\u200d"
+		case strings.EqualFold(body, "shy"):
+			return "\u00ad"
 		}
 		return m
 	})

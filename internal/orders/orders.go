@@ -212,11 +212,13 @@ func Extract(p parser.Parsed) *Order {
 		}
 	}
 
-	// Items: best-effort "Item: …" lines.
+	// Items: best-effort "Item: …" lines. Sanitized (zero-width chars,
+	// soft hyphens, leftover HTML entities) so template junk neither
+	// pollutes the label nor defeats dedupe.
 	seen := map[string]bool{}
 	for _, rx := range itemPats {
 		for _, m := range rx.FindAllStringSubmatch(text, -1) {
-			item := strings.TrimSpace(m[1])
+			item := sanitizeItem(m[1])
 			key := strings.ToLower(item)
 			if item == "" || seen[key] || len(item) < 3 {
 				continue
@@ -347,6 +349,18 @@ func normalizeRef(s string) string {
 		return ""
 	}
 	return s
+}
+
+// zwRe matches zero-width / soft-hyphen characters and leftover HTML
+// entity text that template markup leaves behind in extracted items.
+var zwRe = regexp.MustCompile(`[\x{200b}\x{200c}\x{200d}\x{2060}\x{feff}\x{00ad}]|&[a-zA-Z]+;`)
+
+// sanitizeItem cleans a captured item title: zero-width characters,
+// soft hyphens, and leftover entities go; whitespace collapses.
+func sanitizeItem(s string) string {
+	s = zwRe.ReplaceAllString(s, "")
+	s = strings.Join(strings.Fields(s), " ")
+	return strings.TrimSpace(s)
 }
 
 func truncate(s string, n int) string {

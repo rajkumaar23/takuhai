@@ -58,8 +58,10 @@ func Reconcile(d *db.DB) (Report, error) {
 
 	byRef := map[string]*db.Order{}
 	byTN := map[string]*db.Order{}
+	byID := map[int64]*db.Order{}
 	for i := range orders {
 		o := &orders[i]
+		byID[o.ID] = o
 		if o.OrderRef != "" {
 			byRef[strings.ToLower(o.OrderRef)] = o
 		}
@@ -78,10 +80,17 @@ func Reconcile(d *db.DB) (Report, error) {
 
 	for i := range shipments {
 		s := &shipments[i]
-		// Already linked? Keep the link.
+		// Already linked? Keep the link and keep reporting it.
 		if s.OrderID != nil && *s.OrderID != 0 {
 			linkedOrders[*s.OrderID]++
 			linkedShipments[s.ID] = true
+			if o, ok := byID[*s.OrderID]; ok {
+				report.Links = append(report.Links, Link{
+					ShipmentID: s.ID, OrderID: o.ID,
+					Retailer: o.Retailer, OrderRef: o.OrderRef,
+					Items: o.Items,
+				})
+			}
 			continue
 		}
 		var match *db.Order

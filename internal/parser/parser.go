@@ -493,6 +493,24 @@ func isAmazonSender(email string) bool {
 	return false
 }
 
+// isEbaySender reports whether the address is an eBay mail domain. Like
+// Amazon, eBay is not a tracked carrier, and its order/item numbers would
+// otherwise masquerade as carrier tracking numbers, so eBay mails are
+// skipped outright.
+func isEbaySender(email string) bool {
+	e := strings.ToLower(strings.TrimSpace(email))
+	at := strings.LastIndex(e, "@")
+	if at < 0 {
+		return false
+	}
+	for _, part := range strings.Split(e[at+1:], ".") {
+		if part == "ebay" {
+			return true
+		}
+	}
+	return false
+}
+
 // ExtractFacts applies the carrier playbooks to a parsed email.
 func ExtractFacts(p Parsed) Fact {
 	f := Fact{
@@ -502,7 +520,7 @@ func ExtractFacts(p Parsed) Fact {
 		Subject:     p.Subject,
 		EmailDate:   p.DateISO,
 	}
-	if isAmazonSender(p.SenderEmail) {
+	if isAmazonSender(p.SenderEmail) || isEbaySender(p.SenderEmail) {
 		f.Carrier = "unknown"
 		return f
 	}

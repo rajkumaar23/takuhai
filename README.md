@@ -13,8 +13,9 @@ Takuhai (宅配 — Japanese for "home delivery") watches your shipments and kee
 - **Live carrier tracking through your own browser** — a single generic CDP (Chrome DevTools Protocol) provider drives a real, trusted browser to pull **FedEx, UPS, and USPS** tracking, including the full scan-level travel history. Point `BRAVE_CDP_URL` at any Chromium-family browser started with `--remote-debugging-port`.
 - **Why a browser, not APIs** — every major carrier's tracking API is shipper/business-gated, and FedEx's consumer tracking data is further gated by Akamai *profile trust* (only an established, human-like browser session passes). Driving your own real browser sidesteps both walls — no aggregators, no stored credentials, no bot-evasion.
 - **Optional email ingestion** — polls a mailbox read-only over IMAP (default 5 min), recognizes shipping emails (FedEx / UPS / USPS), extracts tracking number / carrier / ETA / order reference, and merges them into existing entries by tracking number. When the regex fast path comes up empty, an optional local LLM extracts the details instead — email bodies never leave your network.
+- **Order reconciliation** — the mailbox poll also reads retailer order emails (confirmations, shipping notices, refund alerts — the mails that usually carry *no* tracking number) into an `orders` table, then links every shipment to the order it belongs to: by order number first, then by any tracking number the order's mail mentions. A "Needs attention" panel reports the mismatches — active packages with no matching order, orders nobody is tracking, and duplicate rows tracking one physical package. `GET /api/orders`, `GET|POST /api/reconcile`; `takuhai backfill-orders` seeds the table from a mailbox window.
 - **Automatic soft-archive** — deliveries move to the archive 48h later; one tap to restore. There is no human-driven "mark as delivered" — status is derived from the scan timeline (the most advanced recognized scan wins, with an LLM fallback for text no keyword recognizes) and only ever moves forward.
-- **Apple-inspired UI** — dark/light, mobile-first, PWA-installable, tap-to-copy tracking numbers, carrier tracking links, and a per-shipment scan timeline.
+- **Apple-inspired UI** — dark/light, mobile-first, tap-to-copy tracking numbers, carrier tracking links, and a per-shipment scan timeline. Properly PWA-installable: web app manifest with maskable icons, standalone display mode, and `safe-area-inset` handling so the header stays clear of the notch / Dynamic Island when added to a phone's home screen.
 - **Go, minimal deps** — one static binary (`CGO_ENABLED=0`); only three maintained libraries: `modernc.org/sqlite` (pure-Go SQLite), `emersion/go-imap`, and `coder/websocket`.
 
 ## Tracking model
@@ -56,8 +57,33 @@ Runs as a single container (Kubernetes, or any container host). SQLite is single
 ```sh
 takuhai serve          # HTTP server + IMAP / tracking / archive workers
 takuhai ingest a.eml b.eml   # backfill shipments from saved emails (--dry-run to preview)
+takuhai backfill-orders --days 30   # seed the orders table from a mailbox window (read-only)
 takuhai status         # print config, sync state, and shipment counts
 ```
+
+## Order reconciliation
+
+Shipping emails carry tracking numbers; retailer order emails carry the
+*meaning* (which store, which order, what items) but usually no tracking
+number. Takuhai reads both:
+
+1. Every polled email is also tested for order-likeness (retailer sender or
+   order markers in subject/body; carrier and food-delivery senders are
+   excluded). Order mails are merged into an `orders` table keyed by order
+   number — lifecycle fields follow the newest email, items/tracking numbers
+   accumulate.
+2. `Reconcile` links each shipment to its order: by order number first,
+   then by tracking numbers the order's mail mentions. Links persist on the
+   shipment (`order_id`).
+3. Findings (recomputed on demand, `GET|POST /api/reconcile`):
+   - `shipment_without_order` — an active package with no matching order mail;
+   - `untracked_order` — a recent order (not delivered/refunded/canceled)
+     with no shipment linked to it;
+   - `duplicate` — two rows whose tracking numbers are prefix-related on the
+     same carrier (a truncated re-ingest of one package).
+
+`GET /api/orders` returns the orders with their parsed items, tracking
+numbers, and linked shipments; shipment cards render a linked-order chip.
 
 ## License
 

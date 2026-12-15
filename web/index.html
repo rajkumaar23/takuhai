@@ -7,6 +7,8 @@
 <meta name="color-scheme" content="dark light">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Takuhai">
+<meta name="mobile-web-app-capable" content="yes">
 <title>Takuhai — 宅配</title>
 <link rel="icon" type="image/png" href="/assets/favicon-32.png">
 <link rel="apple-touch-icon" href="/assets/apple-touch-icon.png">
@@ -67,6 +69,9 @@
     margin:0;background:var(--bg);color:var(--label);
     font:17px/1.4 -apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",Roboto,sans-serif;
     -webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility;
+    /* Standalone (home-screen) mode runs under the status bar: keep page
+       content clear of the notch / Dynamic Island. */
+    padding-top:env(safe-area-inset-top);
     padding-bottom:calc(34px + env(safe-area-inset-bottom));
   }
   /* Luminous field for the glass to refract — restrained, Apple-like */
@@ -83,7 +88,7 @@
 
   /* ---------- Floating glass bar ---------- */
   header{
-    position:sticky;top:8px;z-index:20;
+    position:sticky;top:calc(8px + env(safe-area-inset-top));z-index:20;
     max-width:680px;margin:8px auto 0;padding:12px 14px;
     display:flex;align-items:center;gap:10px;
     background:var(--glass-bar);
@@ -275,6 +280,26 @@
 
   /* stage-advance flash */
   .card.just-advanced{animation:advance 1.5s cubic-bezier(.32,.72,0,1)}
+
+  /* ---------- Reconcile findings ---------- */
+  .findings{padding:12px 14px 6px;margin-bottom:14px}
+  .findings-h{font-size:12px;font-weight:600;color:var(--secondary);
+    text-transform:uppercase;letter-spacing:.05em;margin-bottom:4px;
+    display:flex;align-items:center;gap:6px}
+  .findings-count{background:var(--glass-fill-hi);border-radius:999px;
+    padding:1px 7px;font-size:11px;color:var(--label)}
+  .finding{display:flex;gap:9px;align-items:baseline;padding:8px 0;
+    border-top:0.5px solid var(--separator);font-size:13.5px;line-height:1.4}
+  .finding:first-of-type{border-top:none}
+  .finding[data-sid]{cursor:pointer}
+  .finding-kind{flex:none;font-size:10.5px;font-weight:600;padding:2.5px 8px;
+    border-radius:999px;background:var(--glass-fill-hi);color:var(--secondary);
+    box-shadow:inset 0 0.5px 0 var(--rim);white-space:nowrap}
+  .k-duplicate{color:var(--orange)}
+  .k-untracked_order{color:var(--blue)}
+  .k-shipment_without_order{color:var(--secondary)}
+  .finding-detail{color:var(--label);min-width:0;overflow-wrap:anywhere}
+  .order-line{color:var(--secondary)}
   @keyframes advance{
     0%{box-shadow:inset 0 0.5px 0 var(--rim), 0 0 0 3px rgba(10,132,255,.5), var(--shadow)}
     100%{box-shadow:inset 0 0.5px 0 var(--rim), 0 0 0 0 rgba(10,132,255,0), var(--shadow)}
@@ -602,7 +627,14 @@ function card(s, idx, providers){
 
   const eta = s.eta ? `<div class="meta">ETA <b>${fmtDate(s.eta)}</b></div>` : "";
   const item = `<div class="meta item-annot" data-id="${s.id}" data-value="${escapeHtml(s.item_summary||"")}" title="${s.item_summary?"Click to edit":"Click to add"}">${s.item_summary?escapeHtml(s.item_summary):'<span class="item-add">+ what is it?</span>'}</div>`;
-  const ref = s.order_ref ? `<div class="meta">Order <b>${escapeHtml(s.order_ref)}</b></div>` : "";
+  // Order chip: the retailer order this package belongs to (linked by the
+  // orders reconciler), falling back to the raw order ref from the mail.
+  let orderLine = "";
+  if(s.order && (s.order.retailer || s.order.order_ref)){
+    orderLine = `<div class="meta order-line">${s.order.retailer?`<b>${escapeHtml(s.order.retailer)}</b> · `:""}Order <b>${escapeHtml(s.order.order_ref || "#"+s.order.id)}</b>${(s.order.items||[]).length?` · ${escapeHtml(s.order.items[0])}${s.order.items.length>1?` +${s.order.items.length-1}`:""}`:""}</div>`;
+  } else if(s.order_ref){
+    orderLine = `<div class="meta">Order <b>${escapeHtml(s.order_ref)}</b></div>`;
+  }
   const tn = s.tracking_number
     ? `<div class="tn" data-tn="${escapeHtml(s.tracking_number)}">${escapeHtml(s.tracking_number)}<small>tap to copy</small></div>`
     : `<div class="tn"><small>no tracking number</small></div>`;
@@ -645,7 +677,7 @@ function card(s, idx, providers){
         <span class="status s-${s.status}">${LABELS[s.status]||s.status}</span>
       </span>
     </div>
-    ${tn}${eta}${item}${updated}${archiveNote}${hint}
+    ${tn}${eta}${item}${orderLine}${updated}${archiveNote}${hint}
     ${stepper(s, advanced)}
     <div class="actions">${track}${restore}${archive}${del}</div>`;
   return el;
@@ -654,11 +686,37 @@ function card(s, idx, providers){
 async function load(){
   try{
     const r = await fetch("/api/shipments"); const data = await r.json();
-    render(data);
+    // Reconcile findings ride along; a failure here must not blank the page.
+    let recon = null;
+    try{
+      const rr = await fetch("/api/reconcile");
+      if(rr.ok) recon = await rr.json();
+    }catch(e){}
+    render(data, recon);
   }catch(e){ $("#app").innerHTML = `<p class="empty">Can't reach the API</p>`; }
 }
 
-function render(data){
+const FINDING_LABELS = {
+  duplicate: "Possible duplicate",
+  shipment_without_order: "No matching order",
+  untracked_order: "Order not tracked",
+};
+
+function findingsPanel(findings){
+  const wrap = document.createElement("div");
+  wrap.className = "findings glass";
+  let html = `<div class="findings-h">Needs attention<span class="findings-count">${findings.length}</span></div>`;
+  findings.forEach(f=>{
+    html += `<div class="finding"${f.shipment_id?` data-sid="${f.shipment_id}"`:""}>
+      <span class="finding-kind k-${escapeHtml(f.kind)}">${FINDING_LABELS[f.kind]||escapeHtml(f.kind)}</span>
+      <span class="finding-detail">${escapeHtml(f.detail)}</span>
+    </div>`;
+  });
+  wrap.innerHTML = html;
+  return wrap;
+}
+
+function render(data, recon){
   const {shipments, sync={}} = data;
   const providers = (((data.config||{}).tracking)||{}).providers || [];
   const active = shipments.filter(s=>!["delivered","archived"].includes(s.status));
@@ -673,6 +731,9 @@ function render(data){
     : `${syncTxt}${sync.emails_scanned?`<br>${sync.emails_scanned} emails scanned`:""}`;
 
   const app = $("#app"); app.innerHTML = "";
+  if(recon && Array.isArray(recon.findings) && recon.findings.length){
+    app.appendChild(findingsPanel(recon.findings));
+  }
   const section = (title, count) => {
     const h = document.createElement("div"); h.className="section-h";
     h.textContent = `${title} (${count})`;
@@ -746,6 +807,8 @@ document.addEventListener("click", async (ev)=>{
     setTimeout(load, 4000);
     return;
   }
+  const findEl = ev.target.closest(".finding[data-sid]");
+  if(findEl){ openSheet(Number(findEl.dataset.sid)); return; }
   const cardEl = ev.target.closest(".card");
   if(cardEl && cardEl.dataset.id && !ev.target.closest("button, a, .tn, .item-annot")){
     openSheet(Number(cardEl.dataset.id));

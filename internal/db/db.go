@@ -33,6 +33,35 @@ const archived = "archived"
 
 var wsRe = regexp.MustCompile(`\s+`)
 
+// Order is one retailer order, merged across its emails (see internal/orders).
+type Order struct {
+	ID              int64   `json:"id"`
+	Retailer        string  `json:"retailer"`
+	OrderRef        string  `json:"order_ref"`
+	Items           string  `json:"items"` // "; "-joined titles
+	Status          string  `json:"status"`
+	LastSubject     string  `json:"last_subject"`
+	LastEmailAt     *string `json:"last_email_at"`
+	TrackingNumbers string  `json:"tracking_numbers"` // "; "-joined
+	MessageID       string  `json:"message_id"`
+	SenderDomain    string  `json:"sender_domain"`
+	FirstSeenAt     string  `json:"first_seen_at"`
+	UpdatedAt       string  `json:"updated_at"`
+}
+
+// OrderFact is an order extracted from one email, awaiting upsert.
+type OrderFact struct {
+	Retailer        string
+	OrderRef        string
+	Items           []string
+	Status          string
+	Subject         string
+	MessageID       string
+	EmailDate       string // ISO or ""
+	SenderDomain    string
+	TrackingNumbers []string
+}
+
 // Shipment is one tracked delivery (column-exact with the API contract).
 type Shipment struct {
 	ID               int64   `json:"id"`
@@ -54,6 +83,7 @@ type Shipment struct {
 	Manual           int     `json:"manual"`
 	LastCheckedAt    *string `json:"last_checked_at"`
 	TrackingDetail   *string `json:"tracking_detail"`
+	OrderID          *int64  `json:"order_id,omitempty"`
 }
 
 // TrackingEvent is one scan-history row.
@@ -189,6 +219,23 @@ CREATE TABLE IF NOT EXISTS sync_state (
     emails_scanned INTEGER NOT NULL DEFAULT 0,
     shipments_found INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS orders (
+    id INTEGER PRIMARY KEY,
+    retailer TEXT NOT NULL DEFAULT '',
+    order_ref TEXT NOT NULL DEFAULT '',
+    items TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT '',
+    last_subject TEXT NOT NULL DEFAULT '',
+    last_email_at TEXT,
+    tracking_numbers TEXT NOT NULL DEFAULT '',
+    message_id TEXT NOT NULL DEFAULT '',
+    sender_domain TEXT NOT NULL DEFAULT '',
+    first_seen_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_ref
+    ON orders(order_ref) WHERE order_ref <> '';
+CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
 `
 
 func (d *DB) init() error {
@@ -196,9 +243,12 @@ func (d *DB) init() error {
 		return fmt.Errorf("schema: %w", err)
 	}
 	// Idempotent migrations for columns added after the first release.
-	for _, col := range []string{"last_checked_at TEXT", "tracking_detail TEXT"} {
+	// order_id links a shipment to its retailer order (see internal/orders).
+	for _, col := range []string{"last_checked_at TEXT", "tracking_detail TEXT",
+		"order_id INTEGER REFERENCES orders(id)"} {
 		_, _ = d.sql.Exec("ALTER TABLE shipments ADD COLUMN " + col) // ignore if present
 	}
+	_, _ = d.sql.Exec("CREATE INDEX IF NOT EXISTS idx_shipments_order ON shipments(order_id)")
 	// One-time cleanup: older builds re-inserted scan history every poll
 	// because the UNIQUE(shipment_id, at, description) index treats NULL
 	// descriptions as distinct. Drop the dupes, keeping the oldest row.
@@ -543,7 +593,8 @@ func (d *DB) findShipment(query string, args ...any) (*Shipment, error) {
 	err = rows.Scan(&s.ID, &s.Carrier, &s.CarrierLabel, &s.TrackingNumber, &s.Status,
 		&s.OrderRef, &s.ItemSummary, &s.ETA, &s.ShippedAt, &s.DeliveredAt,
 		&s.ArchivedAt, &s.PreArchiveStatus, &s.FirstSeenAt, &s.LastEmailAt,
-		&s.LastMessageID, &s.EmailCount, &s.Manual, &s.LastCheckedAt, &s.TrackingDetail)
+		&s.LastMessageID, &s.EmailCount, &s.Manual, &s.LastCheckedAt, &s.TrackingDetail,
+		&s.OrderID)
 	if err != nil {
 		return nil, fmt.Errorf("scan shipment: %w", err)
 	}
@@ -676,7 +727,8 @@ func (d *DB) ListShipments() ([]Shipment, error) {
 		if err := rows.Scan(&s.ID, &s.Carrier, &s.CarrierLabel, &s.TrackingNumber, &s.Status,
 			&s.OrderRef, &s.ItemSummary, &s.ETA, &s.ShippedAt, &s.DeliveredAt,
 			&s.ArchivedAt, &s.PreArchiveStatus, &s.FirstSeenAt, &s.LastEmailAt,
-			&s.LastMessageID, &s.EmailCount, &s.Manual, &s.LastCheckedAt, &s.TrackingDetail); err != nil {
+			&s.LastMessageID, &s.EmailCount, &s.Manual, &s.LastCheckedAt, &s.TrackingDetail,
+			&s.OrderID); err != nil {
 			return nil, fmt.Errorf("scan shipment: %w", err)
 		}
 		all = append(all, s)
@@ -993,4 +1045,234 @@ func (d *DB) UpdateItemSummary(shipmentID int64, itemSummary string) error {
 	_, err := d.sql.Exec("UPDATE shipments SET item_summary = ? WHERE id = ?",
 		nullIfEmpty(strings.TrimSpace(itemSummary)), shipmentID)
 	return err
+}
+
+// --- orders ----------------------------------------------------------------
+
+const orderColumns = `id, retailer, order_ref, items, status, last_subject,
+    last_email_at, tracking_numbers, message_id, sender_domain,
+    first_seen_at, updated_at`
+
+func scanOrder(row interface{ Scan(...any) error }) (Order, error) {
+	var o Order
+	err := row.Scan(&o.ID, &o.Retailer, &o.OrderRef, &o.Items, &o.Status,
+		&o.LastSubject, &o.LastEmailAt, &o.TrackingNumbers, &o.MessageID,
+		&o.SenderDomain, &o.FirstSeenAt, &o.UpdatedAt)
+	return o, err
+}
+
+// UpsertOrder merges one order email into the orders table. Matching:
+// order number first, then Message-ID. Lifecycle fields (status, subject,
+// last_email_at, message_id) follow the newest email; retailer/items fill
+// once and never blank; tracking numbers accumulate. Returns (id, created).
+func (d *DB) UpsertOrder(f OrderFact) (int64, bool, error) {
+	now := UTCNowISO()
+	items := strings.Join(f.Items, "; ")
+	tns := joinUnique(nil, f.TrackingNumbers, 24)
+
+	var existing *Order
+	if f.OrderRef != "" {
+		var err error
+		existing, err = d.findOrder("SELECT "+orderColumns+" FROM orders WHERE order_ref = ?", f.OrderRef)
+		if err != nil {
+			return 0, false, err
+		}
+	}
+	if existing == nil && f.MessageID != "" {
+		var err error
+		existing, err = d.findOrder("SELECT "+orderColumns+" FROM orders WHERE message_id = ?", f.MessageID)
+		if err != nil {
+			return 0, false, err
+		}
+	}
+	if existing == nil && f.OrderRef == "" && f.SenderDomain != "" {
+		// A ref-less mail (a ship notice, say) belongs to a recent order
+		// from the same retailer when one exists — merge into it instead
+		// of splitting the order across two rows.
+		cutoff := time.Now().UTC().AddDate(0, 0, -21).Format("2006-01-02T15:04:05Z")
+		var err error
+		existing, err = d.findOrder(`SELECT `+orderColumns+` FROM orders
+		    WHERE sender_domain = ? AND order_ref <> ''
+		      AND COALESCE(last_email_at, first_seen_at) >= ?
+		    ORDER BY COALESCE(last_email_at, first_seen_at) DESC LIMIT 1`,
+			f.SenderDomain, cutoff)
+		if err != nil {
+			return 0, false, err
+		}
+	}
+
+	if existing == nil {
+		res, err := d.sql.Exec(`INSERT INTO orders
+		   (retailer, order_ref, items, status, last_subject, last_email_at,
+		    tracking_numbers, message_id, sender_domain, first_seen_at, updated_at)
+		   VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+			f.Retailer, f.OrderRef, items, f.Status, f.Subject, nullIfEmpty(f.EmailDate),
+			strings.Join(tns, "; "), f.MessageID, f.SenderDomain, now, now)
+		if err != nil {
+			return 0, false, fmt.Errorf("insert order: %w", err)
+		}
+		id, _ := res.LastInsertId()
+		return id, true, nil
+	}
+
+	// Merge: newest email wins on lifecycle fields; never blank known values.
+	newer := f.EmailDate != "" &&
+		(existing.LastEmailAt == nil || *existing.LastEmailAt == "" || f.EmailDate >= *existing.LastEmailAt)
+	mergedTns := joinUnique(splitSemi(existing.TrackingNumbers), tns, 24)
+	mergedItems := existing.Items
+	if mergedItems == "" {
+		mergedItems = items
+	}
+	retailer := existing.Retailer
+	if retailer == "" {
+		retailer = f.Retailer
+	}
+	status, subject := existing.Status, existing.LastSubject
+	emailAt, msgID := existing.LastEmailAt, existing.MessageID
+	if newer {
+		if f.Status != "" {
+			status = f.Status
+		}
+		if f.Subject != "" {
+			subject = f.Subject
+		}
+		if f.EmailDate != "" {
+			emailAt = nullIfEmpty(f.EmailDate)
+		}
+		if f.MessageID != "" {
+			msgID = f.MessageID
+		}
+	}
+	if _, err := d.sql.Exec(`UPDATE orders SET
+	    retailer = ?, items = ?, status = ?, last_subject = ?, last_email_at = ?,
+	    tracking_numbers = ?, message_id = ?, sender_domain = ?, updated_at = ?
+	    WHERE id = ?`,
+		retailer, mergedItems, status, subject, emailAt,
+		strings.Join(mergedTns, "; "), msgID,
+		firstNonEmptyStr(f.SenderDomain, existing.SenderDomain), now, existing.ID); err != nil {
+		return 0, false, fmt.Errorf("update order: %w", err)
+	}
+	return existing.ID, false, nil
+}
+
+// CountOrders returns the number of stored orders.
+func (d *DB) CountOrders() (int, error) {
+	var n int
+	if err := d.sql.QueryRow("SELECT COUNT(*) FROM orders").Scan(&n); err != nil {
+		return 0, fmt.Errorf("count orders: %w", err)
+	}
+	return n, nil
+}
+
+// GetOrder returns one order by id.
+func (d *DB) GetOrder(id int64) (*Order, error) {
+	return d.findOrder("SELECT "+orderColumns+" FROM orders WHERE id = ?", id)
+}
+
+// ListOrders returns all orders, most recent email first.
+func (d *DB) ListOrders() ([]Order, error) {
+	rows, err := d.sql.Query("SELECT " + orderColumns +
+		" FROM orders ORDER BY COALESCE(last_email_at, first_seen_at) DESC, id DESC")
+	if err != nil {
+		return nil, fmt.Errorf("list orders: %w", err)
+	}
+	defer rows.Close()
+	var out []Order
+	for rows.Next() {
+		o, err := scanOrder(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan order: %w", err)
+		}
+		out = append(out, o)
+	}
+	return out, rows.Err()
+}
+
+func (d *DB) findOrder(query string, args ...any) (*Order, error) {
+	rows, err := d.sql.Query(query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("find order: %w", err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		return nil, nil // not found
+	}
+	o, err := scanOrder(rows)
+	if err != nil {
+		return nil, fmt.Errorf("scan order: %w", err)
+	}
+	return &o, nil
+}
+
+// SetShipmentOrder links a shipment to an order (idempotent).
+func (d *DB) SetShipmentOrder(shipmentID, orderID int64) error {
+	_, err := d.sql.Exec("UPDATE shipments SET order_id = ? WHERE id = ?", orderID, shipmentID)
+	if err != nil {
+		return fmt.Errorf("set shipment order: %w", err)
+	}
+	return nil
+}
+
+// ShipmentsForOrder returns the shipments linked to one order.
+func (d *DB) ShipmentsForOrder(orderID int64) ([]Shipment, error) {
+	rows, err := d.sql.Query("SELECT * FROM shipments WHERE order_id = ? ORDER BY id", orderID)
+	if err != nil {
+		return nil, fmt.Errorf("shipments for order: %w", err)
+	}
+	defer rows.Close()
+	var out []Shipment
+	for rows.Next() {
+		var s Shipment
+		if err := rows.Scan(&s.ID, &s.Carrier, &s.CarrierLabel, &s.TrackingNumber, &s.Status,
+			&s.OrderRef, &s.ItemSummary, &s.ETA, &s.ShippedAt, &s.DeliveredAt,
+			&s.ArchivedAt, &s.PreArchiveStatus, &s.FirstSeenAt, &s.LastEmailAt,
+			&s.LastMessageID, &s.EmailCount, &s.Manual, &s.LastCheckedAt, &s.TrackingDetail,
+			&s.OrderID); err != nil {
+			return nil, fmt.Errorf("scan shipment: %w", err)
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+func splitSemi(s string) []string {
+	if s == "" {
+		return nil
+	}
+	parts := strings.Split(s, "; ")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// joinUnique appends src values not already in dst, capped at max.
+func joinUnique(dst, src []string, max int) []string {
+	seen := map[string]bool{}
+	for _, v := range dst {
+		seen[v] = true
+	}
+	for _, v := range src {
+		if v != "" && !seen[v] {
+			seen[v] = true
+			dst = append(dst, v)
+		}
+	}
+	if len(dst) > max {
+		dst = dst[:max]
+	}
+	return dst
+}
+
+func firstNonEmptyStr(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
 }

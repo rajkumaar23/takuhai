@@ -54,11 +54,12 @@ var All = []Carrier{
 		Name: "usps", Label: "USPS",
 		Domains: []string{"usps.com"},
 		Brands:  []string{"usps", "united states postal"},
-		// 20-22 digit USPS tracking numbers. They start with 9 (9400…,
-		// 9300…, 9234…); the old prefix list (9400|9200|93|94|95) missed
-		// 92xx numbers. Leading 9 + this length keeps false positives rare.
+		// USPS tracking numbers start with 9 (9400…, 9300…, 9234…).
+		// The old prefix list (9400|9200|93|94|95) missed 92xx numbers.
+		// Length runs to 26 digits: parcel-locker / Informed Delivery
+		// identifiers are longer than the classic 22-digit IMpb.
 		TNPATTERNS: []*regexp.Regexp{
-			regexp.MustCompile(`\b(9\d{19,21})\b`),
+			regexp.MustCompile(`\b(9\d{19,25})\b`),
 		},
 		TrackURL: "https://tools.usps.com/go/TrackConfirmAction.action?tLabels={tn}",
 	},

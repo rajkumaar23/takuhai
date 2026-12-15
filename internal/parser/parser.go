@@ -66,6 +66,7 @@ var statusPatterns = []struct {
 		regexp.MustCompile(`\bdelivery (?:confirmation|complete|completed|successful)\b`),
 		regexp.MustCompile(`\byour (?:package|order|item|delivery|shipment) (?:was |has been )?delivered\b`),
 		regexp.MustCompile(`\bpackage delivered\b`),
+		regexp.MustCompile(`\b(?:item|package) delivered\b`),
 	}},
 	{"out_for_delivery", []*regexp.Regexp{
 		regexp.MustCompile(`\bout for delivery\b`),
@@ -133,6 +134,13 @@ var wsRe = regexp.MustCompile(`\s+`)
 
 var encodedWordRe = regexp.MustCompile(`(?i)=\?([^?]+)\?([bq])\?([^?]*)\?=`)
 
+// softBreakRe matches the whitespace BETWEEN two adjacent encoded-words:
+// the first word ends "?=" and the next starts "=?". RFC 2047 §6.2: that
+// whitespace is a soft encoding boundary and must be dropped — keeping it
+// splits tokens (tracking numbers!) that were folded across encoded-words,
+// e.g. a subject line-wrapped mid-number.
+var softBreakRe = regexp.MustCompile(`(?i)(\?=)[ \t\r\n]+(=\?[^?]*\?[bq]\?)`)
+
 // decodeHeaderWord decodes RFC 2047 encoded-words (=?utf-8?B?...?=) in place,
 // returning a trimmed plain string.
 func decodeHeaderWord(value string) string {
@@ -141,6 +149,15 @@ func decodeHeaderWord(value string) string {
 	}
 	if !strings.Contains(value, "=?") {
 		return strings.TrimSpace(value)
+	}
+	// Drop soft-break whitespace repeatedly so chains of three or more
+	// encoded-words converge.
+	for {
+		replaced := softBreakRe.ReplaceAllString(value, "$1$2")
+		if replaced == value {
+			break
+		}
+		value = replaced
 	}
 	return strings.TrimSpace(encodedWordRe.ReplaceAllStringFunc(value, func(m string) string {
 		g := encodedWordRe.FindStringSubmatch(m)

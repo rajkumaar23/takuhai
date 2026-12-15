@@ -1,7 +1,8 @@
 // Command takuhai: self-hosted delivery tracker.
 //
 // Subcommands: serve (default — server + IMAP/tracking worker), ingest
-// (backfill from .eml files), status (print db + sync state).
+// (backfill from .eml files), backfill-orders (seed the orders table from
+// a mailbox window), status (print db + sync state).
 package main
 
 import (
@@ -12,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -19,6 +21,7 @@ import (
 	"github.com/rajkumaar23/takuhai/internal/config"
 	"github.com/rajkumaar23/takuhai/internal/db"
 	"github.com/rajkumaar23/takuhai/internal/mailbox"
+	"github.com/rajkumaar23/takuhai/internal/orders"
 	"github.com/rajkumaar23/takuhai/internal/parser"
 	"github.com/rajkumaar23/takuhai/internal/server"
 	"github.com/rajkumaar23/takuhai/internal/tracking"
@@ -38,10 +41,12 @@ func main() {
 		serve(cfg)
 	case "ingest":
 		ingest(cfg, args)
+	case "backfill-orders":
+		backfillOrders(cfg, args)
 	case "status":
 		status(cfg)
 	default:
-		fmt.Fprintf(os.Stderr, "unknown command %q (serve|ingest|status)\n", cmd)
+		fmt.Fprintf(os.Stderr, "unknown command %q (serve|ingest|backfill-orders|status)\n", cmd)
 		os.Exit(2)
 	}
 }
@@ -80,6 +85,35 @@ func serve(cfg *config.Config) {
 
 	workerStop := make(chan struct{})
 	go worker(cfg, d, mailbox.New(cfg, d), pollTrigger, workerStop)
+
+	// One-shot orders seed: the orders feature is new, and the regular
+	// poll only sees same-day mail (its checkpoint). When the orders table
+	// is empty, re-scan the whole lookback window in the background so the
+	// first reconcile has history to work with. Idempotent — skipped once
+	// any order exists.
+	if cfg.IMAPConfigured() {
+		go func() {
+			defer func() {
+				if r := recover(); r != nil {
+					slog.Error("orders seed error", "panic", r)
+				}
+			}()
+			n, err := d.CountOrders()
+			if err != nil || n > 0 {
+				return
+			}
+			slog.Info("orders: table empty — seeding from mailbox window",
+				"days", cfg.LookbackDays)
+			since := time.Now().UTC().AddDate(0, 0, -cfg.LookbackDays)
+			stats := mailbox.New(cfg, d).BackfillOrders(since)
+			if stats.Err != "" {
+				slog.Warn("orders: seed failed", "err", stats.Err)
+				return
+			}
+			slog.Info("orders: seed done", "scanned", stats.EmailsScanned,
+				"order_mails", stats.OrderMails, "orders", stats.OrdersNew)
+		}()
+	}
 
 	if !cfg.IMAPConfigured() {
 		slog.Warn("IMAP not configured (IMAP_HOST/IMAP_USER/IMAP_PASS unset) — " +
@@ -138,7 +172,8 @@ func worker(cfg *config.Config, d *db.DB, poller *mailbox.Poller,
 					slog.Warn("poll error", "err", stats.Err)
 				} else {
 					slog.Info("poll", "scanned", stats.EmailsScanned, "new", stats.NewShipments,
-						"updated", stats.Updated, "skipped", stats.Skipped)
+						"updated", stats.Updated, "skipped", stats.Skipped,
+						"order_mails", stats.OrderMails, "orders_new", stats.OrdersNew)
 				}
 			}
 			if hasProviders && cfg.TrackEnabled &&
@@ -174,14 +209,25 @@ func ingest(cfg *config.Config, args []string) {
 	}
 	d := openDB(cfg)
 	defer d.Close()
-	var totalNew, totalUpd int
+	var totalNew, totalUpd, ordersNew, ordersMerged int
 	for _, path := range paths {
 		raw, err := os.ReadFile(path)
 		if err != nil {
 			fmt.Printf("ERR   %s: %v\n", path, err)
 			continue
 		}
-		facts := parser.ExtractFacts(parser.ParseMessage(raw))
+		parsed := parser.ParseMessage(raw)
+		// Orders ride along: .eml backfill seeds the orders table too.
+		if o := orders.Extract(parsed); o != nil {
+			if _, created, err := d.UpsertOrder(toOrderFact(o)); err == nil {
+				if created {
+					ordersNew++
+				} else {
+					ordersMerged++
+				}
+			}
+		}
+		facts := parser.ExtractFacts(parsed)
 		if !parser.LooksLikeShipping(facts) {
 			fmt.Printf("SKIP  %s  (not a shipping email)\n", path)
 			continue
@@ -209,8 +255,38 @@ func ingest(cfg *config.Config, args []string) {
 			facts.Carrier, facts.TrackingNumber, facts.Status)
 	}
 	if !dryRun {
-		fmt.Printf("done: %d new, %d updated\n", totalNew, totalUpd)
+		fmt.Printf("done: %d new, %d updated; orders: %d new, %d merged\n",
+			totalNew, totalUpd, ordersNew, ordersMerged)
 	}
+}
+
+// backfillOrders seeds the orders table from a mailbox window
+// (read-only IMAP scan; orders only, no shipments, no sync-state writes).
+// Usage: takuhai backfill-orders [--days N]
+func backfillOrders(cfg *config.Config, args []string) {
+	days := cfg.LookbackDays
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--days" && i+1 < len(args) {
+			if n, err := strconv.Atoi(args[i+1]); err == nil && n > 0 {
+				days = n
+				i++
+			}
+		}
+	}
+	if !cfg.IMAPConfigured() {
+		fmt.Fprintln(os.Stderr, "backfill-orders: IMAP not configured")
+		os.Exit(2)
+	}
+	d := openDB(cfg)
+	defer d.Close()
+	since := time.Now().UTC().AddDate(0, 0, -days)
+	stats := mailbox.New(cfg, d).BackfillOrders(since)
+	if stats.Err != "" {
+		fmt.Fprintf(os.Stderr, "backfill-orders: %v\n", stats.Err)
+		os.Exit(1)
+	}
+	fmt.Printf("scanned %d emails — %d order mails, %d new orders, %d merged\n",
+		stats.EmailsScanned, stats.OrderMails, stats.OrdersNew, stats.Updated)
 }
 
 // status prints the config, sync state, and shipment counts.
@@ -245,6 +321,7 @@ func toDBFact(f parser.Fact) db.Fact {
 	return db.Fact{
 		MessageID:      f.MessageID,
 		Sender:         f.Sender,
+		Subject:        f.Subject,
 		Carrier:        f.Carrier,
 		CarrierLabel:   f.CarrierLabel,
 		TrackingNumber: f.TrackingNumber,
@@ -253,6 +330,19 @@ func toDBFact(f parser.Fact) db.Fact {
 		ItemSummary:    f.ItemSummary,
 		ETA:            f.ETA,
 		EmailDate:      f.EmailDate,
-		Subject:        f.Subject,
+	}
+}
+
+func toOrderFact(o *orders.Order) db.OrderFact {
+	return db.OrderFact{
+		Retailer:        o.Retailer,
+		OrderRef:        o.OrderRef,
+		Items:           o.Items,
+		Status:          o.Status,
+		Subject:         o.Subject,
+		MessageID:       o.MessageID,
+		EmailDate:       o.EmailDate,
+		SenderDomain:    o.SenderDomain,
+		TrackingNumbers: o.TrackingNumbers,
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"github.com/rajkumaar23/takuhai/internal/carriers"
 	"github.com/rajkumaar23/takuhai/internal/config"
 	"github.com/rajkumaar23/takuhai/internal/db"
+	"github.com/rajkumaar23/takuhai/internal/orders"
 )
 
 const maxBody = 64 << 10 // 64 KiB
@@ -46,6 +47,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/shipments/{id}/delete", s.delete)
 	mux.HandleFunc("POST /api/shipments/{id}/item", s.updateItem)
 	mux.HandleFunc("GET /api/carriers", s.carriers)
+	mux.HandleFunc("GET /api/orders", s.listOrders)
+	mux.HandleFunc("GET /api/reconcile", s.reconcile)
+	mux.HandleFunc("POST /api/reconcile", s.reconcile)
 	mux.HandleFunc("POST /api/poll", s.poll)
 	mux.HandleFunc("/", s.static)
 	return mux
@@ -69,8 +73,26 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 // shipmentOut is a Shipment plus the server-computed track_url + event_count.
 type shipmentOut struct {
 	db.Shipment
-	TrackURL   *string `json:"track_url"`
-	EventCount int     `json:"event_count"`
+	TrackURL   *string    `json:"track_url"`
+	EventCount int        `json:"event_count"`
+	Order      *orderMini `json:"order,omitempty"`
+}
+
+// orderMini is the order summary attached to a linked shipment.
+type orderMini struct {
+	ID       int64    `json:"id"`
+	Retailer string   `json:"retailer"`
+	OrderRef string   `json:"order_ref"`
+	Items    []string `json:"items"`
+	Status   string   `json:"status"`
+}
+
+// orderOut is a full order with parsed lists and its linked shipments.
+type orderOut struct {
+	db.Order
+	Items     []string      `json:"items_list"`
+	TNs       []string      `json:"tracking_numbers_list"`
+	Shipments []shipmentOut `json:"shipments"`
 }
 
 type syncOut struct {
@@ -97,18 +119,11 @@ func (s *Server) listShipments(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	orderIdx := s.ordersIndex()
 	out := make([]shipmentOut, 0, len(shipments))
 	counts := map[string]int{}
 	for _, sh := range shipments {
-		var trackURL *string
-		if sh.TrackingNumber != nil && *sh.TrackingNumber != "" {
-			if u := carriers.TrackURL(sh.Carrier, *sh.TrackingNumber); u != "" {
-				trackURL = &u
-			}
-		}
-		out = append(out, shipmentOut{
-			Shipment: sh, TrackURL: trackURL, EventCount: evCounts[sh.ID],
-		})
+		out = append(out, s.shipOut(sh, evCounts, orderIdx))
 		counts[sh.Status]++
 	}
 	writeJSON(w, 200, map[string]any{
@@ -121,6 +136,92 @@ func (s *Server) listShipments(w http.ResponseWriter, r *http.Request) {
 		},
 		"config": s.cfg.SafeDict(),
 	})
+}
+
+// ordersIndex maps order id -> order for attaching to shipments.
+func (s *Server) ordersIndex() map[int64]db.Order {
+	orders, err := s.db.ListOrders()
+	if err != nil {
+		return map[int64]db.Order{}
+	}
+	idx := make(map[int64]db.Order, len(orders))
+	for _, o := range orders {
+		idx[o.ID] = o
+	}
+	return idx
+}
+
+// shipOut renders one shipment with its track URL, event count, and linked
+// order (when it has one).
+func (s *Server) shipOut(sh db.Shipment, evCounts map[int64]int,
+	orderIdx map[int64]db.Order) shipmentOut {
+	var trackURL *string
+	if sh.TrackingNumber != nil && *sh.TrackingNumber != "" {
+		if u := carriers.TrackURL(sh.Carrier, *sh.TrackingNumber); u != "" {
+			trackURL = &u
+		}
+	}
+	so := shipmentOut{Shipment: sh, TrackURL: trackURL, EventCount: evCounts[sh.ID]}
+	if sh.OrderID != nil {
+		if o, ok := orderIdx[*sh.OrderID]; ok {
+			so.Order = &orderMini{
+				ID: o.ID, Retailer: o.Retailer, OrderRef: o.OrderRef,
+				Items: splitList(o.Items), Status: o.Status,
+			}
+		}
+	}
+	return so
+}
+
+func splitList(s string) []string {
+	if s == "" {
+		return nil
+	}
+	parts := strings.Split(s, "; ")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// listOrders returns every order with its parsed lists and linked shipments.
+func (s *Server) listOrders(w http.ResponseWriter, r *http.Request) {
+	orders, err := s.db.ListOrders()
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	evCounts, _ := s.db.EventCounts()
+	orderIdx := s.ordersIndex()
+	out := make([]orderOut, 0, len(orders))
+	for _, o := range orders {
+		oo := orderOut{
+			Order: o,
+			Items: splitList(o.Items),
+			TNs:   splitList(o.TrackingNumbers),
+		}
+		if ships, err := s.db.ShipmentsForOrder(o.ID); err == nil {
+			for _, sh := range ships {
+				oo.Shipments = append(oo.Shipments, s.shipOut(sh, evCounts, orderIdx))
+			}
+		}
+		out = append(out, oo)
+	}
+	writeJSON(w, 200, map[string]any{"orders": out})
+}
+
+// reconcile links shipments to orders and reports mismatches (GET and POST
+// behave identically — the pass is cheap and idempotent).
+func (s *Server) reconcile(w http.ResponseWriter, r *http.Request) {
+	report, err := orders.Reconcile(s.db)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, report)
 }
 
 func (s *Server) addShipment(w http.ResponseWriter, r *http.Request) {

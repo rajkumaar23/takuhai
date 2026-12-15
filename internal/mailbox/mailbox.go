@@ -27,6 +27,7 @@ import (
 	"github.com/rajkumaar23/takuhai/internal/config"
 	"github.com/rajkumaar23/takuhai/internal/db"
 	"github.com/rajkumaar23/takuhai/internal/llm"
+	"github.com/rajkumaar23/takuhai/internal/orders"
 	"github.com/rajkumaar23/takuhai/internal/parser"
 )
 
@@ -36,6 +37,8 @@ type Stats struct {
 	NewShipments  int
 	Updated       int
 	Skipped       int
+	OrderMails    int
+	OrdersNew     int
 	Err           string
 }
 
@@ -115,6 +118,18 @@ func (p *Poller) PollOnce() Stats {
 		}
 		stats.EmailsScanned++
 		parsed := parser.ParseMessage(raw)
+		// Order mail first: retailer confirmations usually carry no tracking
+		// number, so the shipment gate below would drop them — they are the
+		// only source of "what is this package / which order is it".
+		if o := orders.Extract(parsed); o != nil {
+			stats.OrderMails++
+			_, created, err := d.UpsertOrder(toOrderFact(o))
+			if err != nil {
+				slog.Warn("poll: order upsert failed", "uid", uid, "err", err)
+			} else if created {
+				stats.OrdersNew++
+			}
+		}
 		facts := parser.ExtractFacts(parsed)
 		// AI fallback: let the model read the email when the regex found no
 		// tracking number OR no item name. It fills the tracking number only
@@ -241,4 +256,76 @@ func toDBFact(f parser.Fact) db.Fact {
 		ETA:            f.ETA,
 		EmailDate:      f.EmailDate,
 	}
+}
+
+func toOrderFact(o *orders.Order) db.OrderFact {
+	return db.OrderFact{
+		Retailer:        o.Retailer,
+		OrderRef:        o.OrderRef,
+		Items:           o.Items,
+		Status:          o.Status,
+		Subject:         o.Subject,
+		MessageID:       o.MessageID,
+		EmailDate:       o.EmailDate,
+		SenderDomain:    o.SenderDomain,
+		TrackingNumbers: o.TrackingNumbers,
+	}
+}
+
+// BackfillOrders re-scans the mailbox from the given date and extracts
+// ORDERS ONLY (no shipment recording, no sync-state writes). Used to seed
+// the orders table once — the regular poll's checkpoint means later passes
+// only see same-day mail. Read-only: BODY.PEEK[] never flips \Seen.
+func (p *Poller) BackfillOrders(since time.Time) Stats {
+	stats := Stats{}
+	d := p.db
+
+	c, err := client.DialTLS(fmt.Sprintf("%s:%d", p.cfg.IMAPHost, p.cfg.IMAPPort),
+		&tls.Config{ServerName: p.cfg.IMAPHost})
+	if err != nil {
+		stats.Err = fmt.Sprintf("dial: %v", err)
+		return stats
+	}
+	defer func() { _ = c.Logout() }()
+
+	if err := c.Login(p.cfg.IMAPUser, p.cfg.IMAPPass); err != nil {
+		stats.Err = fmt.Sprintf("login: %v", err)
+		return stats
+	}
+	if _, err := c.Select(p.cfg.IMAPMailbox, true); err != nil {
+		stats.Err = fmt.Sprintf("select: %v", err)
+		return stats
+	}
+	uids, err := c.UidSearch(&imap.SearchCriteria{Since: since})
+	if err != nil {
+		stats.Err = fmt.Sprintf("search: %v", err)
+		return stats
+	}
+	slog.Info("backfill-orders: candidate uids", "count", len(uids),
+		"since", since.Format("2006-01-02"))
+
+	for _, uid := range uids {
+		raw, err := p.fetchRaw(c, uid)
+		if err != nil || len(raw) == 0 {
+			continue
+		}
+		stats.EmailsScanned++
+		parsed := parser.ParseMessage(raw)
+		o := orders.Extract(parsed)
+		if o == nil {
+			continue
+		}
+		stats.OrderMails++
+		_, created, err := d.UpsertOrder(toOrderFact(o))
+		if err != nil {
+			slog.Warn("backfill-orders: upsert failed", "uid", uid, "err", err)
+			continue
+		}
+		if created {
+			stats.OrdersNew++
+		} else {
+			stats.Updated++
+		}
+	}
+	return stats
 }

@@ -61,6 +61,16 @@ var All = []Carrier{
 		},
 		TrackURL: "https://tools.usps.com/go/TrackConfirmAction.action?tLabels={tn}",
 	},
+	{
+		Name: "ontrac", Label: "OnTrac",
+		Domains: []string{"ontrac.com"},
+		Brands:  []string{"ontrac"},
+		// OnTrac numbers are ~15 alphanumerics with no fixed prefix I can
+		// trust yet, so email detection leans on the domain/brand above;
+		// manual adds and the JSON provider need no pattern.
+		TNPATTERNS: []*regexp.Regexp{},
+		TrackURL:   "https://t.ontrac.com/Track/{tn}",
+	},
 }
 
 var byDomain = func() map[string]*Carrier {

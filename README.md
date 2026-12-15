@@ -24,6 +24,7 @@ Takuhai (宅配 — Japanese for "home delivery") watches your shipments and kee
 | FedEx | ✅ via browser (CDP) | data API is Akamai profile-trust gated — needs a real browser session |
 | UPS    | ✅ via browser (CDP) | scan history revealed via "Show Details" |
 | USPS   | ✅ via browser (CDP) | scan history revealed via "See All Tracking History" |
+| OnTrac | ✅ via public JSON API | keyless — a plain HTTP GET; no browser or credentials needed |
 
 Official USPS/FedEx/UPS developer APIs are supported but dormant — they require shipper credentials, so the browser path is the consumer route. Email ingestion is the credential-free fallback that keeps entries current even when the browser is off.
 

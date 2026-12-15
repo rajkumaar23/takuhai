@@ -580,7 +580,7 @@ function card(s, idx, providers){
         (new Date(s.delivered_at).getTime() + 48*3.6e6 - Date.now())/3.6e6))}h</b></div>` : "";
   // Honest status: when no live-tracking source covers this carrier, say so
   // instead of letting a stale status look authoritative.
-  const TRACKABLE = ["fedex","ups","usps"];
+  const TRACKABLE = ["fedex","ups","usps","ontrac"];
   let hint = "";
   if(s.tracking_number && s.status!=="delivered" && s.status!=="archived"){
     if(TRACKABLE.includes(s.carrier) && !(providers||[]).includes(s.carrier)){

@@ -95,6 +95,7 @@ type TrackResult struct {
 	Status string
 	Detail string
 	Events []TrackingEventIn
+	ETA    string // optional estimated delivery date; set only when known
 }
 
 // DB wraps the SQLite handle.
@@ -314,6 +315,14 @@ func (d *DB) ListTrackingEvents(shipmentID int64) ([]TrackingEvent, error) {
 // countdown). Returns true when the status changed.
 func (d *DB) ApplyTracking(shipmentID int64, result TrackResult, currentStatus string) (bool, error) {
 	now := UTCNowISO()
+	// Carry a provider-known estimated delivery date in when the shipment
+	// doesn't have one yet (email-sourced ETAs win; never overwrite).
+	if result.ETA != "" {
+		if _, err := d.sql.Exec(`UPDATE shipments SET eta = ?
+		    WHERE id = ? AND (eta IS NULL OR eta = '')`, result.ETA, shipmentID); err != nil {
+			return false, fmt.Errorf("set eta: %w", err)
+		}
+	}
 	detail := nullIfEmpty(strings.TrimSpace(result.Detail))
 	status := result.Status
 	changed := false

@@ -254,5 +254,7 @@ func ProvidersFor(cfg *config.Config) map[string]Provider {
 	} else if cfg.BraveCDPURL != "" {
 		out["ups"] = newCDPProvider(cfg, upsProfile())
 	}
+	// OnTrac: keyless public JSON API — no credentials, always available.
+	out["ontrac"] = &ontracProvider{}
 	return out
 }

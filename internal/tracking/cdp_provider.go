@@ -37,6 +37,12 @@ type carrierProfile struct {
 	historyReady func(txt string) bool // history loaded?
 	history      func(txt string) []db.TrackingEventIn
 	rawHistory   bool // parse history from RAW innerText (line structure matters)
+
+	// tabURLBase identifies this carrier's tracking pages by URL substring.
+	// Used to ADOPT an already-open tracking tab (e.g. left over from a
+	// previous app version) instead of opening — and focus-stealing — a new
+	// one when no tab id is stored yet.
+	tabURLBase string
 }
 
 // cdpProvider tracks carriers through the user's trusted browser over CDP.
@@ -44,20 +50,24 @@ type cdpProvider struct {
 	cfg     *config.Config
 	cdpURL  string
 	profile carrierProfile
+	d       *db.DB // optional; persists the tracker tab id across restarts
 
 	// trackerTabID is our persistent tab, reused across fetches. Creating a
 	// tab activates the browser window (steals focus); navigating an existing
 	// background tab does not — so we create at most one tab per browser
-	// lifetime instead of one per fetch.
+	// lifetime instead of one per fetch. The id is also stored in the DB so a
+	// restart reuses the same tab rather than opening a new one.
 	trackerTabID string
 }
 
-// newCDPProvider builds a browser provider for one carrier's profile.
-func newCDPProvider(cfg *config.Config, profile carrierProfile) *cdpProvider {
+// newCDPProvider builds a browser provider for one carrier's profile. d may be
+// nil (tab persistence disabled — e.g. tests).
+func newCDPProvider(cfg *config.Config, profile carrierProfile, d *db.DB) *cdpProvider {
 	return &cdpProvider{
 		cfg:     cfg,
 		cdpURL:  strings.TrimRight(cfg.BraveCDPURL, "/"),
 		profile: profile,
+		d:       d,
 	}
 }
 
@@ -154,23 +164,97 @@ func (p *cdpProvider) newTab() map[string]any {
 	return nil
 }
 
-// getTab returns the provider's persistent tracker tab, creating it on first
-// use (or after the browser restarted / the tab was closed). Reusing one tab
-// is what keeps tracking from stealing focus: a created tab activates the
-// window, a navigated existing tab does not.
+// getTab returns the provider's persistent tracker tab, creating it only when
+// no usable one exists. Reusing one tab is what keeps tracking from stealing
+// focus: a created tab activates the window, a navigated existing tab does not.
+// Lookup order: in-memory id → id persisted in the DB (survives app restarts)
+// → adopt an already-open tracking tab → create a new tab and persist its id.
 func (p *cdpProvider) getTab(ctx context.Context) (map[string]any, error) {
+	// 1. In-memory id from an earlier fetch in this process.
 	if p.trackerTabID != "" {
 		if tab := p.findTab(ctx, p.trackerTabID); tab != nil {
 			return tab, nil
 		}
-		p.trackerTabID = "" // stale id — fall through to create
+		p.trackerTabID = "" // stale id — fall through
 	}
+	// 2. Id persisted in the DB: an app restart reuses the same browser tab
+	//    instead of opening (and focus-stealing) a fresh one.
+	if p.d != nil {
+		if stored, err := p.d.GetTrackingTabID(p.profile.name); err == nil && stored != "" {
+			if tab := p.findTab(ctx, stored); tab != nil {
+				p.trackerTabID = stored
+				return tab, nil
+			}
+		}
+	}
+	// 3. No stored id, but a tracking tab from a previous version may still be
+	//    open — adopt it rather than opening (and focus-stealing) a new one.
+	if tab := p.findTabByURL(ctx); tab != nil {
+		id := mStr(tab, "id")
+		p.trackerTabID = id
+		if p.d != nil && id != "" {
+			if err := p.d.SetTrackingTabID(p.profile.name, id); err != nil {
+				slog.Warn("cdp: could not persist tracker tab id",
+					"carrier", p.profile.name, "err", err)
+			}
+		}
+		return tab, nil
+	}
+	// 4. Nothing usable — create one and remember its id for next time.
 	tab := p.newTab()
 	if tab == nil || mStr(tab, "webSocketDebuggerUrl") == "" {
 		return nil, errors.New("could not create a browser tab")
 	}
-	p.trackerTabID = mStr(tab, "id")
+	id := mStr(tab, "id")
+	p.trackerTabID = id
+	if p.d != nil && id != "" {
+		if err := p.d.SetTrackingTabID(p.profile.name, id); err != nil {
+			slog.Warn("cdp: could not persist tracker tab id",
+				"carrier", p.profile.name, "err", err)
+		}
+	}
 	return tab, nil
+}
+
+// findTabByURL returns the first open page tab whose URL matches this carrier's
+// tracking pages, so a leftover tracking tab can be adopted instead of opening
+// a new (focus-stealing) one. nil when none matches.
+func (p *cdpProvider) findTabByURL(ctx context.Context) map[string]any {
+	if p.profile.tabURLBase == "" {
+		return nil
+	}
+	cctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	raw, err := cdp.HTTPJSON(cctx, p.cdpURL+"/json/list", "GET")
+	if err != nil {
+		return nil
+	}
+	var tabs []map[string]any
+	if json.Unmarshal(raw, &tabs) != nil {
+		return nil
+	}
+	return matchTabByURL(tabs, "page", p.profile.tabURLBase)
+}
+
+// matchTabByURL returns the first tab of the given type whose URL contains
+// base and that exposes a debugger websocket. Pure helper so the adoption
+// matching is unit-testable without a live browser.
+func matchTabByURL(tabs []map[string]any, tabType, base string) map[string]any {
+	if base == "" {
+		return nil
+	}
+	for _, t := range tabs {
+		if mStr(t, "type") != tabType {
+			continue
+		}
+		if mStr(t, "webSocketDebuggerUrl") == "" {
+			continue
+		}
+		if strings.Contains(mStr(t, "url"), base) {
+			return t
+		}
+	}
+	return nil
 }
 
 // findTab looks a target up in the browser's current target list.
@@ -267,7 +351,8 @@ func (p *cdpProvider) fetchOne(tn string) (TrackingResult, error) {
 // fedexProfile is the proven FedEx tracking page behavior.
 func fedexProfile() carrierProfile {
 	return carrierProfile{
-		name: "fedex",
+		name:       "fedex",
+		tabURLBase: "fedex.com/fedextrack",
 		trackURL: func(tn string) string {
 			return "https://www.fedex.com/fedextrack/?trknbr=" + url.QueryEscape(tn)
 		},
@@ -304,7 +389,8 @@ const (
 // upsProfile is the UPS tracking page behavior (browser-rendered).
 func upsProfile() carrierProfile {
 	return carrierProfile{
-		name: "ups",
+		name:       "ups",
+		tabURLBase: "ups.com/track",
 		trackURL: func(tn string) string {
 			return "https://www.ups.com/track?tracknum=" + url.QueryEscape(tn)
 		},
@@ -331,7 +417,8 @@ func upsProfile() carrierProfile {
 // to, so we go straight there.
 func uspsProfile() carrierProfile {
 	return carrierProfile{
-		name: "usps",
+		name:       "usps",
+		tabURLBase: "tools.usps.com/tracking",
 		trackURL: func(tn string) string {
 			return "https://tools.usps.com/tracking/" + url.QueryEscape(tn)
 		},

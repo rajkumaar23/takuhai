@@ -236,6 +236,11 @@ CREATE TABLE IF NOT EXISTS orders (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_ref
     ON orders(order_ref) WHERE order_ref <> '';
 CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
+CREATE TABLE IF NOT EXISTS tracking_tabs (
+    carrier TEXT PRIMARY KEY,
+    tab_id TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 `
 
 func (d *DB) init() error {
@@ -1300,4 +1305,33 @@ func firstNonEmptyStr(a, b string) string {
 		return a
 	}
 	return b
+}
+
+// --- CDP tracker-tab persistence -------------------------------------------
+// The tracking browser tab id is remembered per carrier so an app restart
+// reuses the existing tab instead of opening (and focus-stealing) a new one.
+
+// GetTrackingTabID returns the stored CDP tab id for a carrier, or "" if none.
+func (d *DB) GetTrackingTabID(carrier string) (string, error) {
+	var id string
+	err := d.sql.QueryRow("SELECT tab_id FROM tracking_tabs WHERE carrier = ?", carrier).Scan(&id)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("get tracking tab: %w", err)
+	}
+	return id, nil
+}
+
+// SetTrackingTabID stores the CDP tab id for a carrier (upsert).
+func (d *DB) SetTrackingTabID(carrier, tabID string) error {
+	_, err := d.sql.Exec(`INSERT INTO tracking_tabs (carrier, tab_id, updated_at)
+	    VALUES (?,?,?)
+	    ON CONFLICT(carrier) DO UPDATE SET tab_id = excluded.tab_id, updated_at = excluded.updated_at`,
+		carrier, tabID, UTCNowISO())
+	if err != nil {
+		return fmt.Errorf("set tracking tab: %w", err)
+	}
+	return nil
 }

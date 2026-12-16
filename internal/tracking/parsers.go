@@ -459,6 +459,7 @@ func atoiSafe(s string) int {
 type FedExSummary struct {
 	StatusText string
 	Detail     string
+	ETA        string // YYYY-MM-DD estimated delivery, "" when not stated
 }
 
 var (
@@ -481,7 +482,8 @@ func ParseFedExSummary(text string) (FedExSummary, bool) {
 	if m := fxSummaryRe.FindStringSubmatch(rest); m != nil {
 		st := strings.TrimSpace(m[1])
 		delivery := strings.TrimSpace(m[2])
-		return FedExSummary{StatusText: st, Detail: st + " " + delivery}, true
+		return FedExSummary{StatusText: st, Detail: st + " " + delivery,
+			ETA: etaDateToISO(delivery)}, true
 	}
 	if m := fxSummaryRe2.FindStringSubmatch(rest); m != nil {
 		st := strings.TrimSpace(m[1])

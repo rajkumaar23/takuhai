@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/rajkumaar23/takuhai/internal/db"
 )
@@ -93,6 +94,50 @@ func tidyDetail(s string) string {
 	return strings.Join(strings.Fields(s), " ")
 }
 
+// --- delivery-date (ETA) extraction ----------------------------------------
+
+var (
+	// "December 19", "December 19, 2026", or "December 19 2026"
+	etaMonthRe = regexp.MustCompile(`(?i)\b(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{1,2})(?:,?\s*(\d{4}))?`)
+	// "12/19/2026" — US month/day/year, the form FedEx uses
+	etaSlashRe = regexp.MustCompile(`\b(\d{1,2})/(\d{1,2})/(\d{4})\b`)
+)
+
+var etaMonths = map[string]int{
+	"january": 1, "february": 2, "march": 3, "april": 4, "may": 5, "june": 6,
+	"july": 7, "august": 8, "september": 9, "october": 10, "november": 11, "december": 12,
+}
+
+// etaDateToISO pulls a delivery date out of carrier page text and returns it
+// as YYYY-MM-DD ("" when no date is present). Handles the forms the summary
+// pages use: "M/D/YYYY" (FedEx) and "Month D[, ]YYYY" (UPS/USPS). A fragment
+// with no year assumes the current year.
+func etaDateToISO(s string) string {
+	if s == "" {
+		return ""
+	}
+	if m := etaSlashRe.FindStringSubmatch(s); m != nil {
+		mo, _ := strconv.Atoi(m[1])
+		d, _ := strconv.Atoi(m[2])
+		yr, _ := strconv.Atoi(m[3])
+		if mo >= 1 && mo <= 12 && d >= 1 && d <= 31 && yr >= 2000 && yr <= 2100 {
+			return fmt.Sprintf("%04d-%02d-%02d", yr, mo, d)
+		}
+	}
+	if m := etaMonthRe.FindStringSubmatch(s); m != nil {
+		mo := etaMonths[strings.ToLower(m[1])]
+		d, _ := strconv.Atoi(m[2])
+		yr := time.Now().UTC().Year()
+		if m[3] != "" {
+			yr, _ = strconv.Atoi(m[3])
+		}
+		if mo >= 1 && mo <= 12 && d >= 1 && d <= 31 && yr >= 2000 && yr <= 2100 {
+			return fmt.Sprintf("%04d-%02d-%02d", yr, mo, d)
+		}
+	}
+	return ""
+}
+
 // ParseUPSSummary parses the rendered UPS summary page.
 func ParseUPSSummary(text string) (pageSummary, bool) {
 	low := strings.ToLower(text)
@@ -113,14 +158,23 @@ func ParseUPSSummary(text string) (pageSummary, bool) {
 		return pageSummary{}, false
 	}
 	detail := status
+	eta := ""
 	if m := upsEstRe.FindStringSubmatch(text); m != nil {
 		detail = "Estimated delivery " + tidyDetail(m[1])
+		eta = etaDateToISO(m[1])
 	} else if m := upsEventRe.FindStringSubmatch(text); m != nil {
 		detail = tidyDetail(m[1])
 	} else if m := upsDelivToRe.FindStringSubmatch(text); m != nil {
 		detail = status + " " + strings.TrimSpace(m[1])
 	}
-	return pageSummary{StatusText: status, Detail: detail}, true
+	// UPS phrases the estimate several ways ("Estimated delivery …",
+	// "expected to arrive …"); whatever branch produced the detail, it
+	// carries the date — pull the ETA from it when the estimate sentence
+	// did not.
+	if eta == "" {
+		eta = etaDateToISO(detail)
+	}
+	return pageSummary{StatusText: status, Detail: detail, ETA: eta}, true
 }
 
 // ParseUPSHistoryText parses the expanded UPS "Package History" scan list
@@ -331,10 +385,12 @@ func ParseUSPSSummary(text string) (pageSummary, bool) {
 		return pageSummary{}, false
 	}
 	detail := desc
+	eta := ""
 	if m := uspsExpectRe.FindStringSubmatch(text); m != nil {
 		detail = strings.TrimSpace(m[1]) + " — " + desc
+		eta = etaDateToISO(m[1])
 	}
-	return pageSummary{StatusText: desc, Detail: detail}, true
+	return pageSummary{StatusText: desc, Detail: detail, ETA: eta}, true
 }
 
 // ParseUSPSHistoryText parses the expanded USPS scan history from the RAW

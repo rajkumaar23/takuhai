@@ -1335,3 +1335,21 @@ func (d *DB) SetTrackingTabID(carrier, tabID string) error {
 	}
 	return nil
 }
+
+// ShipmentOrderRef returns the order_ref stored on the newest shipment that
+// carries the given tracking number (" " when there is none). Browser
+// providers keyed off a tracking number (Amazon Logistics) use it to reach
+// order-level pages that a bare tracking number cannot open.
+func (d *DB) ShipmentOrderRef(trackingNumber string) (string, error) {
+	var ref string
+	err := d.sql.QueryRow(
+		"SELECT COALESCE(order_ref, '') FROM shipments WHERE tracking_number = ? ORDER BY id DESC LIMIT 1",
+		trackingNumber).Scan(&ref)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("shipment order ref: %w", err)
+	}
+	return ref, nil
+}

@@ -3,15 +3,19 @@
 <!--
   Takuhai CDP browser — background service (macOS LaunchAgent).
 
-  Runs Brave HEADLESS (no window at all, so it can never steal focus) with
-  Chrome DevTools Protocol enabled, which Takuhai drives over the LAN to pull
-  FedEx/UPS/USPS tracking. A dedicated persistent profile lets the browser
-  accumulate the history/cookies carrier sites use to tell a real returning
-  user from a freshly-spun automated one.
+  Runs Brave HEADED (real window, your real profile — so carrier sites keep
+  trusting it) with Chrome DevTools Protocol enabled, which Takuhai drives over
+  the LAN to pull FedEx/UPS/USPS tracking. launchd keeps it up across reboots
+  and crashes.
+
+  Focus-stealing during tracking is NOT handled here — it is fixed server-side:
+  Takuhai reuses one background tab instead of opening a new (window-activating)
+  tab per sync, so a headed browser no longer jumps to the front. This service
+  is mainly about keeping Brave reliably running.
 
   __PROFILE_DIR__ and __PORT__ are substituted by
   scripts/macos/install-brave-cdp-service.sh at install time. Do not load this
-  file directly — install the script does it for you.
+  file directly — the install script does it for you.
 -->
 <plist version="1.0">
 <dict>
@@ -21,15 +25,11 @@
   <key>ProgramArguments</key>
   <array>
     <string>/Applications/Brave Browser.app/Contents/MacOS/Brave Browser</string>
-    <string>--headless=new</string>
     <string>--remote-debugging-port=__PORT__</string>
     <string>--remote-debugging-address=0.0.0.0</string>
     <string>--user-data-dir=__PROFILE_DIR__</string>
-    <string>--window-size=1280,900</string>
-    <string>--disable-blink-features=AutomationControlled</string>
     <string>--no-first-run</string>
     <string>--no-default-browser-check</string>
-    <string>--disable-gpu</string>
     <string>about:blank</string>
   </array>
 

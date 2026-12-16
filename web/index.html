@@ -251,11 +251,11 @@
     box-shadow:0 1px 3px rgba(0,0,0,.18);
   }
   .eta-cal-mon{display:block;background:var(--red);color:#fff;
-    font-size:9px;font-weight:700;letter-spacing:.1em;padding:3px 0 2px}
-  .eta-cal-day{display:block;font-size:21px;font-weight:700;color:var(--label);
-    line-height:1.1;padding:3px 0 0;font-variant-numeric:tabular-nums}
+    font-size:9px;font-weight:700;letter-spacing:.1em;padding:2px 0 1px}
+  .eta-cal-day{display:block;font-size:18px;font-weight:700;color:var(--label);
+    line-height:1.05;padding:2px 0 0;font-variant-numeric:tabular-nums}
   .eta-cal-wd{display:block;font-size:8.5px;font-weight:600;letter-spacing:.07em;
-    color:var(--secondary);text-transform:uppercase;padding:1px 0 4px}
+    color:var(--secondary);text-transform:uppercase;padding:0 0 3px}
   .item-add{color:var(--tertiary);font-style:italic}
   .item-edit{font:inherit;font-size:13px;color:var(--label);background:var(--glass-fill);
     border:0.5px solid var(--blue);border-radius:6px;padding:2px 6px;width:100%;outline:none}
@@ -742,9 +742,10 @@ function card(s, idx, providers){
       </span>
     </div>
     <div class="card-cols">
-      <div class="card-col-main">${tn}${item}${orderLine}${updated}${archiveNote}${hint}</div>
+      <div class="card-col-main">${tn}${item}${orderLine}${archiveNote}${hint}</div>
       ${eta}
     </div>
+    ${updated}
     ${stepper(s, advanced)}
     <div class="actions">${track}${restore}${archive}${del}</div>`;
   return el;

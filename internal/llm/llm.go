@@ -14,11 +14,20 @@ import (
 	"time"
 )
 
-// Result is the shipment detail extracted from an email.
-type Result struct {
-	Carrier        string
-	TrackingNumber string
-	Title          string
+// EmailAnalysis is the model's full verdict on one email: what it is
+// (shipment / order / neither) and the facts it carries. The model is the
+// first and only opinion on email CONTENT; callers apply thin shape
+// validation before storing anything.
+type EmailAnalysis struct {
+	Shipping       bool   // a carrier will move a physical parcel
+	Order          bool   // a retailer order mail (even without a TN)
+	Carrier        string // fedex|ups|usps|dhl|ontrac|amazon|unknown
+	TrackingNumber string // verbatim from the email; "" when none
+	Title          string // item name when stated; "" otherwise
+	OrderRef       string // retailer order number; "" when none
+	Status         string // shipped|in_transit|out_for_delivery|delivered|confirmed|refunded|canceled|""
+	Retailer       string // store/merchant name; "" for carrier mail
+	ETA            string // YYYY-MM-DD when stated; "" otherwise
 }
 
 // Client talks to an OpenAI-compatible /chat/completions endpoint.
@@ -39,17 +48,39 @@ func New(baseURL, model, key string) *Client {
 	}
 }
 
-const systemPrompt = `You extract shipment details from an email. Reply with ONLY one JSON object, no markdown or commentary:
-{"carrier": "...", "tracking_number": "...", "title": "..."}
+const analyzeSystemPrompt = `You analyze one email for a self-hosted delivery tracker. Reply with ONLY a single JSON object — no markdown, no commentary:
 
-- carrier: exactly one of fedex, ups, usps, dhl, amazon, unknown.
-- tracking_number: the carrier's own tracking number (e.g. a UPS 1Z... code, a FedEx number, a USPS number). If the email only contains an order/reference number and no carrier tracking number, use an empty string.
-- title: a short human-readable name for the item being shipped, inferred from the email; empty string if unclear.
-Tracking numbers are often embedded in the tracking links, so use the links as well as the body text.`
+{"shipping": bool, "order": bool, "carrier": "...", "tracking_number": "...", "title": "...", "order_ref": "...", "status": "...", "retailer": "...", "eta": "..."}
 
-// ExtractShipment asks the model to pull carrier / tracking number / title
-// from an email. Returns nil on any failure; the caller keeps the regex facts.
-func (c *Client) ExtractShipment(ctx context.Context, subject, body string, links []string) *Result {
+Field rules:
+- shipping: true only when the email is about a physical parcel a carrier moves (UPS, FedEx, USPS, DHL, OnTrac, Amazon Logistics). Bank alerts, payment confirmations, newsletters, promos, loyalty/points mail, food delivery, locker access codes, and DIGESTS aggregating several packages: false.
+- order: true for a retailer's mail about a purchase order — confirmation, shipping notice, delivery notice, refund or cancellation — even without a tracking number. Carrier mails: order is false.
+- tracking_number: copy EXACTLY as printed in the email (body text or tracking URLs). NEVER invent, extend, or complete a number. Empty string when the email has none.
+- carrier: fedex | ups | usps | dhl | ontrac | amazon | unknown — the carrier moving the parcel, or unknown.
+- title: a short item name when the email states one (product name); empty otherwise. Never reuse the subject's generic phrasing.
+- order_ref: the retailer's order number exactly as printed; empty when none.
+- status: one of shipped | in_transit | out_for_delivery | delivered | confirmed | refunded | canceled — or empty when not stated. Judge the CURRENT state from the latest information in the mail.
+- retailer: the store or merchant name (ExampleMart, FictionShop, WidgetWorld, ...); empty for carrier mail and when unclear.
+- eta: expected delivery date as YYYY-MM-DD when the email states one; empty otherwise.
+
+Examples:
+
+Email subject "Your package has shipped", from tracking@ups.com, body: "Tracking Number: 1Z9999999999999999 ... Expected delivery: Friday, December 18"
+{"shipping": true, "order": false, "carrier": "ups", "tracking_number": "1Z9999999999999999", "title": "", "order_ref": "", "status": "shipped", "retailer": "", "eta": "2026-12-18"}
+
+Email subject "Thanks for shopping with us! Here's your order #:123456789012345.", from orders@store.example, body: "Item: Example Widget ... Estimated arrival: December 20"
+{"shipping": false, "order": true, "carrier": "unknown", "tracking_number": "", "title": "Example Widget", "order_ref": "123456789012345", "status": "confirmed", "retailer": "Example Store", "eta": "2026-12-20"}
+
+Email subject "Your payment of $25.00 is scheduled", from bank@billing.example
+{"shipping": false, "order": false, "carrier": "unknown", "tracking_number": "", "title": "", "order_ref": "", "status": "", "retailer": "", "eta": ""}
+
+Email subject "Your daily USPS digest: 3 packages arriving", listing several tracking numbers
+{"shipping": false, "order": false, "carrier": "unknown", "tracking_number": "", "title": "", "order_ref": "", "status": "", "retailer": "", "eta": ""}`
+
+// AnalyzeEmail asks the model for its full verdict on one email. Returns
+// nil on any failure (timeout, non-200, unparseable JSON) — the caller then
+// falls back to its deterministic path.
+func (c *Client) AnalyzeEmail(ctx context.Context, subject, body string, links []string) *EmailAnalysis {
 	if rs := []rune(body); len(rs) > 8000 {
 		body = string(rs[:8000])
 	}
@@ -64,11 +95,54 @@ func (c *Client) ExtractShipment(ctx context.Context, subject, body string, link
 			user.WriteString(l + "\n")
 		}
 	}
-	content, ok := c.chat(ctx, systemPrompt, user.String())
+	content, ok := c.chat(ctx, analyzeSystemPrompt, user.String())
 	if !ok {
 		return nil
 	}
-	return parseResult(content)
+	return parseAnalysis(content)
+}
+
+// parseAnalysis pulls the first JSON object out of the model's reply and
+// normalizes it. Returns nil when no object is present.
+func parseAnalysis(content string) *EmailAnalysis {
+	start := strings.Index(content, "{")
+	end := strings.LastIndex(content, "}")
+	if start < 0 || end <= start {
+		return nil
+	}
+	var r struct {
+		Shipping       bool   `json:"shipping"`
+		Order          bool   `json:"order"`
+		Carrier        string `json:"carrier"`
+		TrackingNumber string `json:"tracking_number"`
+		Title          string `json:"title"`
+		OrderRef       string `json:"order_ref"`
+		Status         string `json:"status"`
+		Retailer       string `json:"retailer"`
+		ETA            string `json:"eta"`
+	}
+	if err := json.Unmarshal([]byte(content[start:end+1]), &r); err != nil {
+		return nil
+	}
+	a := &EmailAnalysis{
+		Shipping:       r.Shipping,
+		Order:          r.Order,
+		Carrier:        strings.ToLower(strings.TrimSpace(r.Carrier)),
+		TrackingNumber: strings.TrimSpace(r.TrackingNumber),
+		Title:          strings.TrimSpace(r.Title),
+		OrderRef:       strings.TrimSpace(r.OrderRef),
+		Status:         strings.ToLower(strings.TrimSpace(r.Status)),
+		Retailer:       strings.TrimSpace(r.Retailer),
+		ETA:            strings.TrimSpace(r.ETA),
+	}
+	if a.Carrier == "" {
+		a.Carrier = "unknown"
+	}
+	// A shipment claim without a number is unusable for tracking.
+	if a.TrackingNumber == "" {
+		a.Shipping = false
+	}
+	return a
 }
 
 // chat sends one system+user turn to the model and returns its reply text.
@@ -164,25 +238,4 @@ func (c *Client) ClassifyStatus(ctx context.Context, carrier, detail string, eve
 		return word
 	}
 	return ""
-}
-
-// parseResult pulls the first JSON object out of the model's reply.
-func parseResult(content string) *Result {
-	start := strings.Index(content, "{")
-	end := strings.LastIndex(content, "}")
-	if start < 0 || end <= start {
-		return nil
-	}
-	var r struct {
-		Carrier        string `json:"carrier"`
-		TrackingNumber string `json:"tracking_number"`
-		Title          string `json:"title"`
-	}
-	if err := json.Unmarshal([]byte(content[start:end+1]), &r); err != nil {
-		return nil
-	}
-	r.Carrier = strings.ToLower(strings.TrimSpace(r.Carrier))
-	r.TrackingNumber = strings.TrimSpace(r.TrackingNumber)
-	r.Title = strings.TrimSpace(r.Title)
-	return &Result{Carrier: r.Carrier, TrackingNumber: r.TrackingNumber, Title: r.Title}
 }

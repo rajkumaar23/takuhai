@@ -171,7 +171,8 @@ func worker(cfg *config.Config, d *db.DB, poller *mailbox.Poller,
 				if stats.Err != "" {
 					slog.Warn("poll error", "err", stats.Err)
 				} else {
-					slog.Info("poll", "scanned", stats.EmailsScanned, "new", stats.NewShipments,
+					slog.Info("poll", "scanned", stats.EmailsScanned,
+						"analyzed", stats.Analyzed, "new", stats.NewShipments,
 						"updated", stats.Updated, "skipped", stats.Skipped,
 						"order_mails", stats.OrderMails, "orders_new", stats.OrdersNew)
 				}

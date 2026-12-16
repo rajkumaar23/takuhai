@@ -175,6 +175,12 @@ func worker(cfg *config.Config, d *db.DB, poller *mailbox.Poller,
 						"analyzed", stats.Analyzed, "new", stats.NewShipments,
 						"updated", stats.Updated, "skipped", stats.Skipped,
 						"order_mails", stats.OrderMails, "orders_new", stats.OrdersNew)
+					// Keep shipment→order links fresh; the UI no longer
+					// triggers reconcile itself. Findings are computed but
+					// no longer surfaced — links are the useful output.
+					if _, rErr := orders.Reconcile(d); rErr != nil {
+						slog.Warn("reconcile failed", "err", rErr)
+					}
 				}
 			}
 			if hasProviders && cfg.TrackEnabled &&

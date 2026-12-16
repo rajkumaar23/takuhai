@@ -77,9 +77,21 @@ var upsTimeLineRe = regexp.MustCompile(`^(\d{1,2}):(\d{2})\s*([AP])\.?\s*\.?\s*M
 var (
 	upsStatusRe  = regexp.MustCompile(`(?i)Delivery Notice\s+(.+?)\s+(?:check_circle|content_copy|\d)`)
 	upsActiveRe  = regexp.MustCompile(`(Exception Delivered|Label Created|We Have Your Package|On the Way|Out for Delivery|Delivered|Processing at UPS Facility|Pre-Shipment Info Sent to UPS)\s+active`)
-	upsEventRe   = regexp.MustCompile(`((?:Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)day,\s+[A-Z][a-z]+ \d{1,2}[^.]*?\d{1,2}:\d{2}\s*[AP]\.?M\.?)`)
+	upsEventRe   = regexp.MustCompile(`((?:Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)day,\s+[A-Z][a-z]+ \d{1,2}[^.]*?\d{1,2}:\d{2}\s*[AP]\.?\s*M\.?)`)
 	upsDelivToRe = regexp.MustCompile(`(?i)Delivered To:\s*([A-Z][A-Za-z .,]+)`)
+	// upsEstRe captures the "Estimated delivery <window>" sentence, hopping
+	// over the "help" link label UPS renders between the label and the date
+	// (which used to bleed into the detail text). Window: "Saturday,
+	// December 19, 2:00 P.M." optionally "- 6:00 P.M.".
+	upsEstRe = regexp.MustCompile(`(?i)Estimated delivery\s*(?:help\s*)?((?:Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)day,\s+[A-Z][a-z]+ \d{1,2}(?:,\s*\d{4})?(?:\s*,\s*\d{1,2}:\d{2}\s*[AP]\s*\.\s*M\s*\.?(?:\s*-\s*\d{1,2}:\d{2}\s*[AP]\s*\.\s*M\s*\.?)?)?)`)
 )
+
+// tidyDetail normalizes scraped detail text: fixes " ," spacing artifacts
+// and collapses whitespace runs.
+func tidyDetail(s string) string {
+	s = strings.ReplaceAll(s, " ,", ",")
+	return strings.Join(strings.Fields(s), " ")
+}
 
 // ParseUPSSummary parses the rendered UPS summary page.
 func ParseUPSSummary(text string) (pageSummary, bool) {
@@ -101,8 +113,10 @@ func ParseUPSSummary(text string) (pageSummary, bool) {
 		return pageSummary{}, false
 	}
 	detail := status
-	if m := upsEventRe.FindStringSubmatch(text); m != nil {
-		detail = strings.TrimSpace(m[1])
+	if m := upsEstRe.FindStringSubmatch(text); m != nil {
+		detail = "Estimated delivery " + tidyDetail(m[1])
+	} else if m := upsEventRe.FindStringSubmatch(text); m != nil {
+		detail = tidyDetail(m[1])
 	} else if m := upsDelivToRe.FindStringSubmatch(text); m != nil {
 		detail = status + " " + strings.TrimSpace(m[1])
 	}

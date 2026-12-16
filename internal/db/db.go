@@ -359,6 +359,31 @@ func (d *DB) ListTrackingEvents(shipmentID int64) ([]TrackingEvent, error) {
 	return out, rows.Err()
 }
 
+// LatestCarrierEvents returns each shipment's newest carrier-sourced event
+// (the "latest" line on a card — structured scan data, not scraped prose).
+// Shipments without carrier events are absent from the map.
+func (d *DB) LatestCarrierEvents() (map[int64]TrackingEvent, error) {
+	rows, err := d.sql.Query(`SELECT shipment_id, at, stage, description, location, source
+	   FROM tracking_events WHERE source = 'carrier'
+	   ORDER BY shipment_id, at DESC, id DESC`)
+	if err != nil {
+		return nil, fmt.Errorf("latest carrier events: %w", err)
+	}
+	defer rows.Close()
+	out := map[int64]TrackingEvent{}
+	for rows.Next() {
+		var sid int64
+		var e TrackingEvent
+		if err := rows.Scan(&sid, &e.At, &e.Stage, &e.Description, &e.Location, &e.Source); err != nil {
+			return nil, fmt.Errorf("scan tracking event: %w", err)
+		}
+		if _, seen := out[sid]; !seen {
+			out[sid] = e // newest first per shipment
+		}
+	}
+	return out, rows.Err()
+}
+
 // ApplyTracking applies one provider result with the forward-only ladder.
 // Always stamps last_checked_at; updates status only when further up the
 // ladder. A delivered result sets delivered_at (starting the archive

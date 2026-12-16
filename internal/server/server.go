@@ -73,9 +73,10 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 // shipmentOut is a Shipment plus the server-computed track_url + event_count.
 type shipmentOut struct {
 	db.Shipment
-	TrackURL   *string    `json:"track_url"`
-	EventCount int        `json:"event_count"`
-	Order      *orderMini `json:"order,omitempty"`
+	TrackURL    *string           `json:"track_url"`
+	EventCount  int               `json:"event_count"`
+	Order       *orderMini        `json:"order,omitempty"`
+	LatestEvent *db.TrackingEvent `json:"latest_event,omitempty"`
 }
 
 // orderMini is the order summary attached to a linked shipment.
@@ -120,10 +121,11 @@ func (s *Server) listShipments(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	orderIdx := s.ordersIndex()
+	latestEv, _ := s.db.LatestCarrierEvents()
 	out := make([]shipmentOut, 0, len(shipments))
 	counts := map[string]int{}
 	for _, sh := range shipments {
-		out = append(out, s.shipOut(sh, evCounts, orderIdx))
+		out = append(out, s.shipOut(sh, evCounts, orderIdx, latestEv))
 		counts[sh.Status]++
 	}
 	writeJSON(w, 200, map[string]any{
@@ -151,10 +153,10 @@ func (s *Server) ordersIndex() map[int64]db.Order {
 	return idx
 }
 
-// shipOut renders one shipment with its track URL, event count, and linked
-// order (when it has one).
+// shipOut renders one shipment with its track URL, event count, linked
+// order (when it has one), and newest carrier scan (when it has one).
 func (s *Server) shipOut(sh db.Shipment, evCounts map[int64]int,
-	orderIdx map[int64]db.Order) shipmentOut {
+	orderIdx map[int64]db.Order, latestEv map[int64]db.TrackingEvent) shipmentOut {
 	var trackURL *string
 	if sh.TrackingNumber != nil && *sh.TrackingNumber != "" {
 		if u := carriers.TrackURL(sh.Carrier, *sh.TrackingNumber); u != "" {
@@ -169,6 +171,9 @@ func (s *Server) shipOut(sh db.Shipment, evCounts map[int64]int,
 				Items: splitList(o.Items), Status: o.Status,
 			}
 		}
+	}
+	if e, ok := latestEv[sh.ID]; ok {
+		so.LatestEvent = &e
 	}
 	return so
 }
@@ -196,6 +201,7 @@ func (s *Server) listOrders(w http.ResponseWriter, r *http.Request) {
 	}
 	evCounts, _ := s.db.EventCounts()
 	orderIdx := s.ordersIndex()
+	latestEv, _ := s.db.LatestCarrierEvents()
 	out := make([]orderOut, 0, len(orders))
 	for _, o := range orders {
 		oo := orderOut{
@@ -205,7 +211,7 @@ func (s *Server) listOrders(w http.ResponseWriter, r *http.Request) {
 		}
 		if ships, err := s.db.ShipmentsForOrder(o.ID); err == nil {
 			for _, sh := range ships {
-				oo.Shipments = append(oo.Shipments, s.shipOut(sh, evCounts, orderIdx))
+				oo.Shipments = append(oo.Shipments, s.shipOut(sh, evCounts, orderIdx, latestEv))
 			}
 		}
 		out = append(out, oo)

@@ -101,6 +101,9 @@ func (c *Config) SafeDict() map[string]any {
 	if (c.UpsClientID != "" && c.UpsClientSecret != "") || c.BraveCDPURL != "" {
 		providers = append(providers, "ups")
 	}
+	// OnTrac tracks through the keyless public JSON API — no credentials,
+	// always available (mirrors ProvidersFor).
+	providers = append(providers, "ontrac")
 	return map[string]any{
 		"imap_host":       c.IMAPHost,
 		"imap_user":       c.IMAPUser,

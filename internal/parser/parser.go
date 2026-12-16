@@ -95,7 +95,8 @@ const dateCap = `((?:[A-Za-z]+,?\s*(?:[A-Za-z]+)?\s*\d{1,2}(?:,?\s*\d{4})?` +
 	`|\d{1,2}/\d{1,2}/\d{4}|\d{4}-\d{2}-\d{2}))`
 
 var etaPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`(?i)expected(?:ed)?\s+(?:delivery|arrival)\s*(?:date)?\s*(?:is\s*)?[:\s]+` + dateCap),
+	regexp.MustCompile(`(?i)expected(?:ed)?\s+(?:delivery|arrival)\s+(?:by|on)\s+` + dateCap),
+	regexp.MustCompile(`(?i)expected(?:ed)?\s+(?:delivery|arrival)\s*(?:date)?\s*[:\s]+` + dateCap),
 	regexp.MustCompile(`(?i)delivery\s+(?:date|is|scheduled)\s*(?:for)?[:\s]+` + dateCap),
 	regexp.MustCompile(`(?i)(?:arrive|delivered|deliver)\s+(?:by|on)\s+` + dateCap),
 	regexp.MustCompile(`(?i)est(?:imated)?\s+(?:delivery|arrival)\s*[:\s]+` + dateCap),
@@ -545,8 +546,14 @@ func ExtractFacts(p Parsed) Fact {
 	f.TrackingNumber = tn
 	f.Status = detectStatus(p.Subject, p.BodyText)
 
+	// ETA scan also sees HTML-stripped text: HTML-only mails (most retailer
+	// notices) carry the delivery date there and the plain part is empty.
+	etaText := text
+	if p.BodyHTML != "" && p.BodyHTML != p.BodyText {
+		etaText += "\n" + p.BodyHTML
+	}
 	for _, pat := range etaPatterns {
-		if m := pat.FindStringSubmatch(text); m != nil {
+		if m := pat.FindStringSubmatch(etaText); m != nil {
 			f.ETA = parseDateText(m[1], p.DateISO)
 			if f.ETA != "" {
 				break

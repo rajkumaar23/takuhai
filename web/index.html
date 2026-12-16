@@ -281,25 +281,9 @@
   /* stage-advance flash */
   .card.just-advanced{animation:advance 1.5s cubic-bezier(.32,.72,0,1)}
 
-  /* ---------- Reconcile findings ---------- */
-  .findings{padding:12px 14px 6px;margin-bottom:14px}
-  .findings-h{font-size:12px;font-weight:600;color:var(--secondary);
-    text-transform:uppercase;letter-spacing:.05em;margin-bottom:4px;
-    display:flex;align-items:center;gap:6px}
-  .findings-count{background:var(--glass-fill-hi);border-radius:999px;
-    padding:1px 7px;font-size:11px;color:var(--label)}
-  .finding{display:flex;gap:9px;align-items:baseline;padding:8px 0;
-    border-top:0.5px solid var(--separator);font-size:13.5px;line-height:1.4}
-  .finding:first-of-type{border-top:none}
-  .finding[data-sid]{cursor:pointer}
-  .finding-kind{flex:none;font-size:10.5px;font-weight:600;padding:2.5px 8px;
-    border-radius:999px;background:var(--glass-fill-hi);color:var(--secondary);
-    box-shadow:inset 0 0.5px 0 var(--rim);white-space:nowrap}
-  .k-duplicate{color:var(--orange)}
-  .k-untracked_order{color:var(--blue)}
-  .k-shipment_without_order{color:var(--secondary)}
-  .finding-detail{color:var(--label);min-width:0;overflow-wrap:anywhere}
   .order-line{color:var(--secondary)}
+  .latest-when{font-size:11.5px;color:var(--tertiary);margin-top:3px;
+    font-variant-numeric:tabular-nums}
   @keyframes advance{
     0%{box-shadow:inset 0 0.5px 0 var(--rim), 0 0 0 3px rgba(10,132,255,.5), var(--shadow)}
     100%{box-shadow:inset 0 0.5px 0 var(--rim), 0 0 0 0 rgba(10,132,255,0), var(--shadow)}
@@ -520,6 +504,10 @@ matchMedia("(prefers-color-scheme: light)").addEventListener("change",()=>{ if(t
 function toast(msg){ const t=$("#toast"); t.textContent=msg; t.classList.add("show");
   clearTimeout(toast._t); toast._t=setTimeout(()=>t.classList.remove("show"), 2000); }
 
+function fmtDateTime(iso){ if(!iso) return ""; const d=new Date(iso);
+  if(isNaN(d.getTime())) return iso;
+  return d.toLocaleDateString(undefined,{month:"short",day:"numeric"})+", "+
+    d.toLocaleTimeString(undefined,{hour:"numeric",minute:"2-digit"}); }
 function fmtDate(iso){ if(!iso) return ""; const d=new Date(iso);
   return isNaN(d) ? iso : d.toLocaleDateString(undefined,{month:"short",day:"numeric"}); }
 
@@ -639,15 +627,30 @@ function card(s, idx, providers){
     ? `<div class="tn" data-tn="${escapeHtml(s.tracking_number)}">${escapeHtml(s.tracking_number)}<small>tap to copy</small></div>`
     : `<div class="tn"><small>no tracking number</small></div>`;
   const checked = ago(s.last_checked_at);
-  const detail = s.tracking_detail || "";
-  const dashIdx = detail.indexOf(" — ");
-  const evPart = dashIdx >= 0 ? detail.slice(0, dashIdx) : detail;
-  const locPart = dashIdx >= 0 ? detail.slice(dashIdx + 3) : "";
-  const updated = detail
-    ? `<div class="latest">
-        <div class="latest-h">${checked?'<span class="fdot"></span>':""}<span class="latest-label">Latest</span>${checked?`<span class="latest-ago">${checked}</span>`:""}</div>
+  const latestH = `<div class="latest-h">${checked?'<span class="fdot"></span>':""}<span class="latest-label">Latest</span>${checked?`<span class="latest-ago">${checked}</span>`:""}</div>`;
+  // LATEST shows the newest structured carrier scan when one exists —
+  // consistent across carriers — and only falls back to the scraped page
+  // summary for shipments without scan history.
+  let updated = "";
+  const ev = s.latest_event;
+  if(ev){
+    const evMain = ev.description || ev.stage || "Update";
+    const evLoc = ev.location ? ` <span class="latest-loc">· ${escapeHtml(ev.location)}</span>` : "";
+    const evWhen = ev.at ? `<div class="latest-when">${fmtDateTime(ev.at)}</div>` : "";
+    updated = `<div class="latest">${latestH}
+        <div class="latest-ev">${escapeHtml(evMain)}${evLoc}</div>${evWhen}
+      </div>`;
+  } else {
+    const detail = s.tracking_detail || "";
+    if(detail){
+      const dashIdx = detail.indexOf(" — ");
+      const evPart = dashIdx >= 0 ? detail.slice(0, dashIdx) : detail;
+      const locPart = dashIdx >= 0 ? detail.slice(dashIdx + 3) : "";
+      updated = `<div class="latest">${latestH}
         <div class="latest-ev">${escapeHtml(evPart)}${locPart?` <span class="latest-loc">· ${escapeHtml(locPart)}</span>`:""}</div>
-      </div>` : "";
+      </div>`;
+    }
+  }
   const archiveNote = s.status==="delivered" && s.delivered_at
     ? `<div class="meta">Archives in <b>${Math.max(0,Math.round(
         (new Date(s.delivered_at).getTime() + 48*3.6e6 - Date.now())/3.6e6))}h</b></div>` : "";
@@ -686,37 +689,11 @@ function card(s, idx, providers){
 async function load(){
   try{
     const r = await fetch("/api/shipments"); const data = await r.json();
-    // Reconcile findings ride along; a failure here must not blank the page.
-    let recon = null;
-    try{
-      const rr = await fetch("/api/reconcile");
-      if(rr.ok) recon = await rr.json();
-    }catch(e){}
-    render(data, recon);
+    render(data);
   }catch(e){ $("#app").innerHTML = `<p class="empty">Can't reach the API</p>`; }
 }
 
-const FINDING_LABELS = {
-  duplicate: "Possible duplicate",
-  shipment_without_order: "No matching order",
-  untracked_order: "Order not tracked",
-};
-
-function findingsPanel(findings){
-  const wrap = document.createElement("div");
-  wrap.className = "findings glass";
-  let html = `<div class="findings-h">Needs attention<span class="findings-count">${findings.length}</span></div>`;
-  findings.forEach(f=>{
-    html += `<div class="finding"${f.shipment_id?` data-sid="${f.shipment_id}"`:""}>
-      <span class="finding-kind k-${escapeHtml(f.kind)}">${FINDING_LABELS[f.kind]||escapeHtml(f.kind)}</span>
-      <span class="finding-detail">${escapeHtml(f.detail)}</span>
-    </div>`;
-  });
-  wrap.innerHTML = html;
-  return wrap;
-}
-
-function render(data, recon){
+function render(data){
   const {shipments, sync={}} = data;
   const providers = (((data.config||{}).tracking)||{}).providers || [];
   const active = shipments.filter(s=>!["delivered","archived"].includes(s.status));
@@ -731,9 +708,6 @@ function render(data, recon){
     : `${syncTxt}${sync.emails_scanned?`<br>${sync.emails_scanned} emails scanned`:""}`;
 
   const app = $("#app"); app.innerHTML = "";
-  if(recon && Array.isArray(recon.findings) && recon.findings.length){
-    app.appendChild(findingsPanel(recon.findings));
-  }
   const section = (title, count) => {
     const h = document.createElement("div"); h.className="section-h";
     h.textContent = `${title} (${count})`;
@@ -807,8 +781,6 @@ document.addEventListener("click", async (ev)=>{
     setTimeout(load, 4000);
     return;
   }
-  const findEl = ev.target.closest(".finding[data-sid]");
-  if(findEl){ openSheet(Number(findEl.dataset.sid)); return; }
   const cardEl = ev.target.closest(".card");
   if(cardEl && cardEl.dataset.id && !ev.target.closest("button, a, .tn, .item-annot")){
     openSheet(Number(cardEl.dataset.id));

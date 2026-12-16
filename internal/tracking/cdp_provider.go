@@ -20,10 +20,11 @@ import (
 	"github.com/rajkumaar23/takuhai/internal/db"
 )
 
-// pageSummary is a carrier page's parsed status/detail.
+// pageSummary is a carrier page's parsed status/detail/eta.
 type pageSummary struct {
 	StatusText string
 	Detail     string
+	ETA        string // YYYY-MM-DD estimated delivery, "" when not stated
 }
 
 // carrierProfile defines per-carrier tracking-page behavior for cdpProvider.
@@ -345,6 +346,7 @@ func (p *cdpProvider) fetchOne(tn string) (TrackingResult, error) {
 		Status: MapStatusText(summary.StatusText, summary.Detail),
 		Detail: summary.Detail,
 		Events: events,
+		ETA:    summary.ETA,
 	}, nil
 }
 
@@ -367,7 +369,7 @@ func fedexProfile() carrierProfile {
 		},
 		summary: func(txt string) (pageSummary, bool) {
 			s, ok := ParseFedExSummary(txt)
-			return pageSummary{StatusText: s.StatusText, Detail: s.Detail}, ok
+			return pageSummary{StatusText: s.StatusText, Detail: s.Detail, ETA: s.ETA}, ok
 		},
 		detailsJS:    fedexShowDetailsJS,
 		historyReady: func(txt string) bool { return strings.Contains(txt, "Travel History") },

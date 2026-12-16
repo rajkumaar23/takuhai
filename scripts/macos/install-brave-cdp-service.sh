@@ -1,11 +1,13 @@
 #!/bin/bash
 # Install the Takuhai CDP browser as a macOS background service (LaunchAgent).
 #
-# Why: Takuhai's carrier tracking drives a trusted browser over CDP. Run as a
-# normal (headed) Brave, every tracking pass opens a new tab and Chromium
-# activates it — the window jumps to the front and steals your focus. This
-# installs Brave HEADLESS as a launchd service: no window, so it can never
-# take focus, and it survives reboots/logins and crashes (KeepAlive).
+# Runs Brave HEADED (real window + your real profile, so carrier sites keep
+# trusting it) with CDP on port 9224, kept up across reboots/crashes by launchd.
+#
+# The focus-steal during tracking is fixed SERVER-SIDE (Takuhai now reuses one
+# background tab instead of opening a new window-activating tab per sync), so a
+# headed browser no longer jumps to the front. This service is mainly about
+# keeping Brave reliably running — optional if your Brave already stays up.
 #
 # Usage:
 #   ./install-brave-cdp-service.sh              # install / update
@@ -13,13 +15,13 @@
 #
 # Overrides (env):
 #   PORT         CDP port (default 9224 — matches Takuhai's BRAVE_CDP_URL)
-#   PROFILE_DIR  dedicated browser profile (default ~/.takuhai-brave-profile)
+#   PROFILE_DIR browser profile (default: your main Brave profile)
 #   BRAVE_BIN    Brave executable (default /Applications/Brave Browser.app/…)
 set -euo pipefail
 
 LABEL="dev.takuhai.brave-cdp"
 PORT="${PORT:-9224}"
-PROFILE_DIR="${PROFILE_DIR:-$HOME/.takuhai-brave-profile}"
+PROFILE_DIR="${PROFILE_DIR:-$HOME/Library/Application Support/BraveSoftware/Brave-Browser}"
 BRAVE_BIN="${BRAVE_BIN:-/Applications/Brave Browser.app/Contents/MacOS/Brave Browser}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PLIST_SRC="$SCRIPT_DIR/$LABEL.plist"
@@ -89,12 +91,18 @@ Installed. Takuhai reaches it at http://<this-mac's-LAN-IP>:$PORT — if that IP
 is unchanged, BRAVE_CDP_URL in the Takuhai manifest already points here.
 
 Notes:
-  * Headless => the browser never opens a window, so it cannot steal focus.
+  * HEADED + your main Brave profile => carrier "browser trust" is preserved.
+    Focus-steal during syncs is fixed server-side (tab reuse), not here.
+  * This service should be the ONE thing launching Brave (same profile = one
+    instance). Let it start Brave at login; if you launch Brave yourself first
+    WITHOUT the debug port, Takuhai won't be able to reach it.
+  * KeepAlive: quitting Brave makes the service reopen it. To stop for real,
+    run this script with --uninstall.
   * The CDP port binds 0.0.0.0 with NO auth so the k3s node can reach it.
     Preferably firewall $PORT to only your k3s node's IP.
-  * Carrier sites judge browser "trust". This service uses a DEDICATED profile
-    ($PROFILE_DIR), separate from your personal Brave. If FedEx/UPS/USPS pages
-    start failing after a while, that's the trust gap — tell me and we'll adjust.
+  * Want it separate from your personal Brave? PROFILE_DIR=~/.takuhai-brave-profile
+    — but a fresh profile lacks the trust carrier sites expect; tracking can
+    stall until it ages.
   * Log: /tmp/takuhai-brave-cdp.log
 EOF
     exit 0

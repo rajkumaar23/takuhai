@@ -44,6 +44,12 @@ type cdpProvider struct {
 	cfg     *config.Config
 	cdpURL  string
 	profile carrierProfile
+
+	// trackerTabID is our persistent tab, reused across fetches. Creating a
+	// tab activates the browser window (steals focus); navigating an existing
+	// background tab does not — so we create at most one tab per browser
+	// lifetime instead of one per fetch.
+	trackerTabID string
 }
 
 // newCDPProvider builds a browser provider for one carrier's profile.
@@ -148,38 +154,61 @@ func (p *cdpProvider) newTab() map[string]any {
 	return nil
 }
 
+// getTab returns the provider's persistent tracker tab, creating it on first
+// use (or after the browser restarted / the tab was closed). Reusing one tab
+// is what keeps tracking from stealing focus: a created tab activates the
+// window, a navigated existing tab does not.
+func (p *cdpProvider) getTab(ctx context.Context) (map[string]any, error) {
+	if p.trackerTabID != "" {
+		if tab := p.findTab(ctx, p.trackerTabID); tab != nil {
+			return tab, nil
+		}
+		p.trackerTabID = "" // stale id — fall through to create
+	}
+	tab := p.newTab()
+	if tab == nil || mStr(tab, "webSocketDebuggerUrl") == "" {
+		return nil, errors.New("could not create a browser tab")
+	}
+	p.trackerTabID = mStr(tab, "id")
+	return tab, nil
+}
+
+// findTab looks a target up in the browser's current target list.
+func (p *cdpProvider) findTab(ctx context.Context, id string) map[string]any {
+	cctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	raw, err := cdp.HTTPJSON(cctx, p.cdpURL+"/json/list", "GET")
+	if err != nil {
+		return nil
+	}
+	var tabs []map[string]any
+	if json.Unmarshal(raw, &tabs) != nil {
+		return nil
+	}
+	for _, t := range tabs {
+		if mStr(t, "id") == id && mStr(t, "webSocketDebuggerUrl") != "" {
+			return t
+		}
+	}
+	return nil
+}
+
 func (p *cdpProvider) fetchOne(tn string) (TrackingResult, error) {
 	trackURL := p.profile.trackURL(tn)
 	ctx := context.Background()
 
-	verRaw, err := cdp.HTTPJSON(ctx, p.cdpURL+"/json/version", "GET")
+	// Reuse the persistent tab (see getTab): it is created once per browser
+	// lifetime and never closed here, so repeated tracking passes don't keep
+	// activating (focus-stealing) the browser window.
+	tab, err := p.getTab(ctx)
 	if err != nil {
-		return TrackingResult{}, fmt.Errorf("cdp version: %w", err)
+		return TrackingResult{}, err
 	}
-	var ver map[string]any
-	_ = json.Unmarshal(verRaw, &ver)
-	browserWS := mStr(ver, "webSocketDebuggerUrl")
-
-	tab := p.newTab()
-	if tab == nil || mStr(tab, "webSocketDebuggerUrl") == "" {
-		return TrackingResult{}, errors.New("could not create a browser tab")
-	}
-	tabID := mStr(tab, "id")
 	sess, err := cdp.NewSession(ctx, mStr(tab, "webSocketDebuggerUrl"))
 	if err != nil {
 		return TrackingResult{}, fmt.Errorf("cdp session: %w", err)
 	}
-	defer func() {
-		sess.Close()
-		if browserWS != "" { // best effort: close our tab
-			bctx, bc := context.WithTimeout(context.Background(), 8*time.Second)
-			defer bc()
-			if b, err := cdp.NewSession(bctx, browserWS); err == nil {
-				_, _ = b.Command(bctx, "Target.closeTarget", map[string]any{"targetId": tabID})
-				b.Close()
-			}
-		}
-	}()
+	defer sess.Close() // the tab stays open for the next fetch
 
 	nctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	_, _ = sess.Command(nctx, "Page.navigate", map[string]any{"url": trackURL})

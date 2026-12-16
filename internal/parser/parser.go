@@ -536,6 +536,21 @@ func ExtractFacts(p Parsed) Fact {
 	} else if carrier != nil {
 		tn, _ = carriers.FindTrackingNumber(text, carrier)
 	}
+	// Amazon Logistics: TBA numbers are unambiguous, and amazon.com can't be
+	// a carrier sender domain (it is the order retailer's domain — see
+	// carriers.All), so scan for the TBA shape directly instead of relying on
+	// sender- or URL-based detection. Only the amazon patterns are tried, so
+	// no other carrier's shapes can leak in here.
+	if tn == "" {
+		if amz := carriers.ByName("amazon"); amz != nil {
+			for _, pat := range amz.TNPATTERNS {
+				if m := pat.FindStringSubmatch(text); m != nil {
+					tn, carrier = m[1], amz
+					break
+				}
+			}
+		}
+	}
 
 	f.Carrier = "unknown"
 	f.CarrierLabel = ""

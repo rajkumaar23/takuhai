@@ -73,6 +73,23 @@ var All = []Carrier{
 		TNPATTERNS: []*regexp.Regexp{},
 		TrackURL:   "https://t.ontrac.com/Track/{tn}",
 	},
+	{
+		Name: "amazon", Label: "Amazon",
+		// amazon.com is deliberately NOT a sender domain: it is also the
+		// order retailer's domain, and isCarrierSender would then make the
+		// orders feature skip Amazon order mail. Amazon Logistics parcels
+		// are detected by their unambiguous TBA number instead — the parser
+		// scans for it directly (ExtractFacts), so no sender domain is needed.
+		Domains: []string{},
+		Brands:  []string{},
+		// Amazon Logistics tracking numbers: TBA followed by 12 digits.
+		TNPATTERNS: []*regexp.Regexp{
+			regexp.MustCompile(`\b(TBA\d{12})\b`),
+		},
+		// No public {tn} tracking page — Amazon's tracker is per-package and
+		// login-only; the amazon provider walks order-details → progress-tracker.
+		TrackURL: "https://www.amazon.com/gp/your-account/order-history",
+	},
 }
 
 var byDomain = func() map[string]*Carrier {
@@ -94,6 +111,16 @@ func LabelFor(name string) string {
 		}
 	}
 	return ""
+}
+
+// ByName returns the carrier with the given name, or nil.
+func ByName(name string) *Carrier {
+	for i := range All {
+		if All[i].Name == name {
+			return &All[i]
+		}
+	}
+	return nil
 }
 
 // ByDomain returns the carrier for a sender address, or nil. Suffix-matches

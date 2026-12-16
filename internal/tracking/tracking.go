@@ -257,5 +257,10 @@ func ProvidersFor(cfg *config.Config, d *db.DB) map[string]Provider {
 	}
 	// OnTrac: keyless public JSON API — no credentials, always available.
 	out["ontrac"] = &ontracProvider{}
+	// Amazon Logistics: the per-package tracker is login-only, so it runs
+	// through the user's signed-in browser (CDP) — never an API.
+	if cfg.BraveCDPURL != "" {
+		out["amazon"] = newAmazonProvider(cfg, d)
+	}
 	return out
 }

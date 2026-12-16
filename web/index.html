@@ -219,6 +219,9 @@
   .chip.c-fedex{background:#4D148C}
   .chip.c-ups{background:#351C15}
   .chip.c-usps{background:#333366}
+  .chip.c-ontrac{background:#FFFFFF}
+  [data-theme="light"] .chip.c-ontrac{border:0.5px solid var(--hairline);box-shadow:0 1px 4px rgba(0,0,0,.12)}
+  .chip.c-amazon{background:#232F3E}
   .chip.c-generic{background:var(--glass-fill-hi);border:0.5px solid var(--hairline);
     box-shadow:inset 0 0.5px 0 var(--rim)}
   .status{
@@ -497,8 +500,10 @@
 <script>
 const $ = (s, el=document) => el.querySelector(s);
 const LOGOS = {fedex:"/assets/icons/fedex.svg", ups:"/assets/icons/ups.svg",
-  usps:"/assets/icons/usps.svg"};
-const CHIPBG = {fedex:"c-fedex", ups:"c-ups", usps:"c-usps"};
+  usps:"/assets/icons/usps.svg", ontrac:"/assets/icons/ontrac.png",
+  amazon:"/assets/icons/amazon.svg"};
+const CHIPBG = {fedex:"c-fedex", ups:"c-ups", usps:"c-usps", ontrac:"c-ontrac",
+  amazon:"c-amazon"};
 const LABELS = {shipped:"Shipped", in_transit:"In transit", out_for_delivery:"Out for delivery",
   delivered:"Delivered", archived:"Archived"};
 const STAGE = {shipped:0, in_transit:1, out_for_delivery:2, delivered:3, archived:3};

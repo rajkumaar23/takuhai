@@ -110,11 +110,20 @@ func (p *amazonProvider) fetchParcel(tba string) (TrackingResult, error) {
 	}
 	defer sess.Close() // the tab stays open for the next fetch
 
-	// Step 1 — order-details: list this order's parcel trackers.
+	// Step 1 — order-details: list this order's parcel trackers. The page is
+	// an SPA that renders the Track-package links asynchronously, so poll
+	// until they appear instead of reading the DOM the instant we navigate.
 	if err := p.navigate(sess, amazonOrderDetailsBase+orderID); err != nil {
 		return TrackingResult{}, err
 	}
-	trackURLs := p.evalTrackLinks(sess)
+	var trackURLs []string
+	for i := 0; i < 8; i++ { // up to ~24s for the SPA to render its links
+		time.Sleep(3 * time.Second)
+		trackURLs = p.evalTrackLinks(sess)
+		if len(trackURLs) > 0 {
+			break
+		}
+	}
 	if len(trackURLs) == 0 {
 		return TrackingResult{}, fmt.Errorf("amazon: no parcel trackers for order %s", orderID)
 	}

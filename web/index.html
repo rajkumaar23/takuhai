@@ -622,7 +622,16 @@ function card(s, idx, providers){
   if(advanced) el.classList.add("just-advanced");
 
   const eta = s.eta ? `<div class="meta">ETA <b>${fmtDate(s.eta)}</b></div>` : "";
-  const item = `<div class="meta item-annot" data-id="${s.id}" data-value="${escapeHtml(s.item_summary||"")}" title="${s.item_summary?"Click to edit":"Click to add"}">${s.item_summary?escapeHtml(s.item_summary):'<span class="item-add">+ what is it?</span>'}</div>`;
+  // The "+ what is it?" prompt is the package's description only when there's
+  // no order line to describe it — with an order chip present, an empty second
+  // line just reads as redundant. (A known item_summary always shows.)
+  const hasOrderChip = !!(s.order && (s.order.retailer || s.order.order_ref)) || !!s.order_ref;
+  let item = "";
+  if (s.item_summary) {
+    item = `<div class="meta item-annot" data-id="${s.id}" data-value="${escapeHtml(s.item_summary)}" title="Click to edit">${escapeHtml(s.item_summary)}</div>`;
+  } else if (!hasOrderChip) {
+    item = `<div class="meta item-annot" data-id="${s.id}" data-value="" title="Click to add"><span class="item-add">+ what is it?</span></div>`;
+  }
   // Order chip: the retailer order this package belongs to (linked by the
   // orders reconciler), falling back to the raw order ref from the mail.
   let orderLine = "";

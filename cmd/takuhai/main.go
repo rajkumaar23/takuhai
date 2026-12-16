@@ -146,7 +146,11 @@ func worker(cfg *config.Config, d *db.DB, poller *mailbox.Poller,
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 	var lastPoll, lastTrack time.Time
-	hasProviders := len(tracking.ProvidersFor(cfg)) > 0
+	// Build providers ONCE and reuse them across passes so the CDP providers
+	// keep their cached tracker tab (rebuilding per pass reopens a tab each
+	// time — the focus-steal this avoids).
+	providers := tracking.ProvidersFor(cfg)
+	hasProviders := len(providers) > 0
 
 	for {
 		triggered := false
@@ -185,7 +189,7 @@ func worker(cfg *config.Config, d *db.DB, poller *mailbox.Poller,
 			}
 			if hasProviders && cfg.TrackEnabled &&
 				now.Sub(lastTrack) >= time.Duration(cfg.TrackPollMinutes)*time.Minute {
-				tstats := tracking.PollTracking(d, cfg)
+				tstats := tracking.PollTracking(d, cfg, providers)
 				lastTrack = time.Now()
 				if tstats.Checked > 0 {
 					slog.Info("tracking", "checked", tstats.Checked,

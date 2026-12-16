@@ -39,6 +39,7 @@
     --glass-grad-a:rgba(255,255,255,.075);
     --glass-grad-b:rgba(255,255,255,.042);
     --glass-bar:rgba(28,30,38,.8);
+    --bar-solid:rgb(26,28,35);
     --rim:rgba(255,255,255,.22);
     --shadow:0 1px 2px rgba(0,0,0,.4), 0 12px 32px rgba(0,0,0,.35);
     --focus:rgba(10,132,255,.35);
@@ -58,6 +59,7 @@
       --glass-grad-a:rgba(255,255,255,.62);
       --glass-grad-b:rgba(255,255,255,.40);
       --glass-bar:rgba(242,242,247,.8);
+      --bar-solid:rgb(242,242,247);
       --rim:rgba(255,255,255,.85);
       --shadow:0 1px 2px rgba(15,20,30,.08), 0 10px 28px rgba(15,20,30,.14);
       --focus:rgba(0,122,255,.28);
@@ -86,14 +88,13 @@
       radial-gradient(1000px 700px at 50% 115%, rgba(0,122,255,.07), transparent 62%),
       radial-gradient(620px 540px at 26% 46%, rgba(0,122,255,.05), transparent 60%);}
 
-  /* ---------- Floating glass bar ---------- */
+  /* ---------- Floating bar (solid — no backdrop blur, which frosted and
+     read as "blurred" on iOS standalone near the status bar) ---------- */
   header{
     position:sticky;top:calc(8px + env(safe-area-inset-top));z-index:20;
     max-width:680px;margin:8px auto 0;padding:12px 14px;
     display:flex;align-items:center;gap:10px;
-    background:var(--glass-bar);
-    backdrop-filter:blur(40px) saturate(180%);
-    -webkit-backdrop-filter:blur(40px) saturate(180%);
+    background:var(--bar-solid);
     border:0.5px solid var(--hairline);border-radius:30px;
     box-shadow:inset 0 0.5px 0 var(--rim), var(--shadow);
   }

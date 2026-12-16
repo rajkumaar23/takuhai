@@ -22,9 +22,13 @@ type PollStats struct {
 // PollTracking runs one tracking pass over every eligible shipment and
 // applies forward-only status updates. One bad provider never kills the
 // pass; per-number failures are logged and skipped.
-func PollTracking(d *db.DB, cfg *config.Config) PollStats {
+//
+// providers is supplied by the caller (not built here) so the SAME provider
+// instances — and the CDP providers' cached tracker tab — survive across
+// passes. Rebuilding them every pass would reset the cached tab id and open
+// a fresh browser tab on every cycle.
+func PollTracking(d *db.DB, cfg *config.Config, providers map[string]Provider) PollStats {
 	stats := PollStats{}
-	providers := ProvidersFor(cfg)
 	if len(providers) == 0 {
 		return stats
 	}

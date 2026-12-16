@@ -54,6 +54,17 @@ if [[ ! -f "$PLIST_SRC" ]]; then
   exit 1
 fi
 
+# Refuse to install on top of a browser that already holds the CDP port —
+# otherwise the verify step would false-positive on the old instance.
+if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
+  echo "Port $PORT is already in use by another process:" >&2
+  lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >&2 || true
+  echo >&2
+  echo "Quit the Brave instance that is running with --remote-debugging-port=$PORT" >&2
+  echo "(the one Takuhai uses today), then re-run this script." >&2
+  exit 1
+fi
+
 # --- generate + load --------------------------------------------------------
 mkdir -p "$HOME/Library/LaunchAgents"
 sed -e "s#__PROFILE_DIR__#$PROFILE_DIR#" -e "s#__PORT__#$PORT#" \

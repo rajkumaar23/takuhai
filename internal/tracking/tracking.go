@@ -232,8 +232,9 @@ type Provider interface {
 
 // ProvidersFor builds the carrier->provider map from config. Official API
 // credentials take precedence; the user's browser (CDP)
-// is the keyless fallback for every carrier.
-func ProvidersFor(cfg *config.Config) map[string]Provider {
+// is the keyless fallback for every carrier. d (may be nil) lets the CDP
+// providers persist their tracker tab id across restarts.
+func ProvidersFor(cfg *config.Config, d *db.DB) map[string]Provider {
 	if !cfg.TrackEnabled {
 		return map[string]Provider{}
 	}
@@ -242,17 +243,17 @@ func ProvidersFor(cfg *config.Config) map[string]Provider {
 	if cfg.USPSClientID != "" && cfg.USPSClientSecret != "" {
 		out["usps"] = &uspsProvider{cfg: cfg, tokens: tokens}
 	} else if cfg.BraveCDPURL != "" {
-		out["usps"] = newCDPProvider(cfg, uspsProfile())
+		out["usps"] = newCDPProvider(cfg, uspsProfile(), d)
 	}
 	if cfg.FedexClientID != "" && cfg.FedexClientSecret != "" {
 		out["fedex"] = &fedexProvider{cfg: cfg, tokens: tokens}
 	} else if cfg.BraveCDPURL != "" {
-		out["fedex"] = newCDPProvider(cfg, fedexProfile())
+		out["fedex"] = newCDPProvider(cfg, fedexProfile(), d)
 	}
 	if cfg.UpsClientID != "" && cfg.UpsClientSecret != "" {
 		out["ups"] = &upsProvider{cfg: cfg, tokens: tokens}
 	} else if cfg.BraveCDPURL != "" {
-		out["ups"] = newCDPProvider(cfg, upsProfile())
+		out["ups"] = newCDPProvider(cfg, upsProfile(), d)
 	}
 	// OnTrac: keyless public JSON API — no credentials, always available.
 	out["ontrac"] = &ontracProvider{}

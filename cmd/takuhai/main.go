@@ -149,7 +149,7 @@ func worker(cfg *config.Config, d *db.DB, poller *mailbox.Poller,
 	// Build providers ONCE and reuse them across passes so the CDP providers
 	// keep their cached tracker tab (rebuilding per pass reopens a tab each
 	// time — the focus-steal this avoids).
-	providers := tracking.ProvidersFor(cfg)
+	providers := tracking.ProvidersFor(cfg, d)
 	hasProviders := len(providers) > 0
 
 	for {

@@ -240,6 +240,22 @@
   .meta b{color:var(--label);font-weight:600}
   .item-annot{cursor:pointer;border-radius:6px;margin:-1px -4px;padding:1px 4px;transition:background .15s}
   .item-annot:hover{background:var(--glass-fill)}
+  /* ---------- ETA mini-calendar widget ---------- */
+  .card-cols{display:flex;gap:14px;align-items:flex-start}
+  .card-col-main{flex:1;min-width:0}
+  .eta-cal{flex:0 0 auto;display:flex;flex-direction:column;align-items:center;gap:3px;margin-top:1px}
+  .eta-cal-cap{font-size:9px;font-weight:700;letter-spacing:.08em;color:var(--tertiary);text-transform:uppercase}
+  .eta-cal-tile{
+    width:52px;border-radius:10px;overflow:hidden;text-align:center;
+    border:0.5px solid var(--hairline);background:var(--glass-fill);
+    box-shadow:0 1px 3px rgba(0,0,0,.18);
+  }
+  .eta-cal-mon{display:block;background:var(--red);color:#fff;
+    font-size:9px;font-weight:700;letter-spacing:.1em;padding:3px 0 2px}
+  .eta-cal-day{display:block;font-size:21px;font-weight:700;color:var(--label);
+    line-height:1.1;padding:3px 0 0;font-variant-numeric:tabular-nums}
+  .eta-cal-wd{display:block;font-size:8.5px;font-weight:600;letter-spacing:.07em;
+    color:var(--secondary);text-transform:uppercase;padding:1px 0 4px}
   .item-add{color:var(--tertiary);font-style:italic}
   .item-edit{font:inherit;font-size:13px;color:var(--label);background:var(--glass-fill);
     border:0.5px solid var(--blue);border-radius:6px;padding:2px 6px;width:100%;outline:none}
@@ -519,6 +535,17 @@ function fmtDateTime(iso){ if(!iso) return ""; const d=new Date(iso);
 function fmtDate(iso){ if(!iso) return ""; const d=new Date(iso);
   return isNaN(d) ? iso : d.toLocaleDateString(undefined,{month:"short",day:"numeric"}); }
 
+// etaDate parses a date-only ETA ("2026-12-19") as a LOCAL date. new Date()
+// reads that form as UTC midnight, which shifts the day backwards in western
+// timezones — the calendar widget must show the right day.
+function etaDate(eta){
+  if(!eta) return null;
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(eta);
+  if(m) return new Date(+m[1], +m[2]-1, +m[3]);
+  const d = new Date(eta);
+  return isNaN(d) ? null : d;
+}
+
 function ago(iso){
   if(!iso) return null;
   const s=(Date.now()-new Date(iso))/1000;
@@ -621,7 +648,24 @@ function card(s, idx, providers){
     && prevStatuses[s.id]!==s.status && !firstLoad);
   if(advanced) el.classList.add("just-advanced");
 
-  const eta = s.eta ? `<div class="meta">ETA <b>${fmtDate(s.eta)}</b></div>` : "";
+  // ETA as a mini calendar widget (red month bar + day number + weekday)
+  // instead of a plain text line.
+  let eta = "";
+  {
+    const d = etaDate(s.eta);
+    if(d){
+      const mon = d.toLocaleDateString(undefined,{month:"short"}).toUpperCase();
+      const wd  = d.toLocaleDateString(undefined,{weekday:"short"}).toUpperCase();
+      eta = `<div class="eta-cal" title="Estimated delivery: ${mon} ${d.getDate()}">
+        <span class="eta-cal-cap">ETA</span>
+        <span class="eta-cal-tile">
+          <span class="eta-cal-mon">${mon}</span>
+          <span class="eta-cal-day">${d.getDate()}</span>
+          <span class="eta-cal-wd">${wd}</span>
+        </span>
+      </div>`;
+    }
+  }
   // The "+ what is it?" prompt is the package's description only when there's
   // no order line to describe it — with an order chip present, an empty second
   // line just reads as redundant. (A known item_summary always shows.)
@@ -697,7 +741,10 @@ function card(s, idx, providers){
         <span class="status s-${s.status}">${LABELS[s.status]||s.status}</span>
       </span>
     </div>
-    ${tn}${eta}${item}${orderLine}${updated}${archiveNote}${hint}
+    <div class="card-cols">
+      <div class="card-col-main">${tn}${item}${orderLine}${updated}${archiveNote}${hint}</div>
+      ${eta}
+    </div>
     ${stepper(s, advanced)}
     <div class="actions">${track}${restore}${archive}${del}</div>`;
   return el;

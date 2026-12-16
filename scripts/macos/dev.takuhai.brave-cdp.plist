@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Takuhai CDP browser — background service (macOS LaunchAgent).
+
+  Runs Brave HEADLESS (no window at all, so it can never steal focus) with
+  Chrome DevTools Protocol enabled, which Takuhai drives over the LAN to pull
+  FedEx/UPS/USPS tracking. A dedicated persistent profile lets the browser
+  accumulate the history/cookies carrier sites use to tell a real returning
+  user from a freshly-spun automated one.
+
+  __PROFILE_DIR__ and __PORT__ are substituted by
+  scripts/macos/install-brave-cdp-service.sh at install time. Do not load this
+  file directly — install the script does it for you.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.takuhai.brave-cdp</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Applications/Brave Browser.app/Contents/MacOS/Brave Browser</string>
+    <string>--headless=new</string>
+    <string>--remote-debugging-port=__PORT__</string>
+    <string>--remote-debugging-address=0.0.0.0</string>
+    <string>--user-data-dir=__PROFILE_DIR__</string>
+    <string>--window-size=1280,900</string>
+    <string>--disable-blink-features=AutomationControlled</string>
+    <string>--no-first-run</string>
+    <string>--no-default-browser-check</string>
+    <string>--disable-gpu</string>
+    <string>about:blank</string>
+  </array>
+
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+
+  <key>StandardOutPath</key>
+  <string>/tmp/takuhai-brave-cdp.log</string>
+  <key>StandardErrorPath</key>
+  <string>/tmp/takuhai-brave-cdp.log</string>
+</dict>
+</plist>

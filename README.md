@@ -44,7 +44,7 @@ Runs as a single container (Kubernetes, or any container host). SQLite is single
 | Var | Purpose |
 |---|---|
 | `TAKUHAI_DB` | SQLite path (default `/data/takuhai.db`) |
-| `BRAVE_CDP_URL` | CDP endpoint of your trusted browser — enables live tracking |
+| `BRAVE_CDP_URL` | CDP endpoint of your trusted browser — enables live tracking. On macOS, `scripts/macos/install-brave-cdp-service.sh` installs Brave as a **headless launchd service** (port 9224): no window, so tracking passes can never steal focus, and it survives reboots. The CDP port has no auth — firewall it to your k3s node. |
 | `TAKUHAI_POLL_MINUTES` | IMAP poll cadence (default 5) |
 | `TRACK_POLL_MINUTES` | carrier-tracking cadence (default 30) |
 | `TAKUHAI_LLM_BASE_URL` | OpenAI-compatible endpoint (e.g. a local vLLM) for AI email parsing + status fallback — optional |

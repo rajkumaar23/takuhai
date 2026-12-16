@@ -355,14 +355,21 @@
   .sheet-backdrop.open{opacity:1;pointer-events:auto}
   .sheet{position:fixed;left:0;right:0;bottom:0;z-index:41;max-height:80vh;max-height:80dvh;
     display:flex;flex-direction:column;border-radius:24px 24px 0 0;
-    transform:translateY(102%);transition:transform .34s cubic-bezier(.32,.72,0,1);
+    transform:translateY(102%);visibility:hidden;
+    /* visibility flips to hidden only AFTER the slide-out finishes, so the
+       close animation still plays; while hidden the sheet is not painted at
+       all — no shadow/backdrop-filter sliver peeking at the bottom, and it
+       cannot intercept clicks. */
+    transition:transform .34s cubic-bezier(.32,.72,0,1),visibility 0s linear .34s;
     padding-bottom:env(safe-area-inset-bottom)}
-  .sheet.open{transform:translateY(0)}
+  .sheet.open{transform:translateY(0);visibility:visible;
+    transition:transform .34s cubic-bezier(.32,.72,0,1),visibility 0s linear 0s}
   @media (min-width:640px){
     .sheet{left:50%;right:auto;top:50%;bottom:auto;width:min(560px,92vw);
-      border-radius:24px;transform:translate(-50%,-46%) scale(.96);opacity:0;
-      transition:transform .28s cubic-bezier(.32,.72,0,1),opacity .2s ease}
-    .sheet.open{transform:translate(-50%,-50%) scale(1);opacity:1}
+      border-radius:24px;transform:translate(-50%,-46%) scale(.96);opacity:0;visibility:hidden;
+      transition:transform .28s cubic-bezier(.32,.72,0,1),opacity .2s ease,visibility 0s linear .28s}
+    .sheet.open{transform:translate(-50%,-50%) scale(1);opacity:1;visibility:visible;
+      transition:transform .28s cubic-bezier(.32,.72,0,1),opacity .2s ease,visibility 0s linear 0s}
     .sheet-grabber{display:none}
   }
   .sheet-grabber{width:36px;height:5px;border-radius:3px;background:var(--separator);

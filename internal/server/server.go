@@ -473,6 +473,15 @@ func (s *Server) static(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", ctype)
 	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	// The UI shell must never be served stale — iOS caches standalone PWAs
+	// aggressively and a cached index.html means users never see a fix.
+	// Assets (icons, art) change rarely; cache them briefly.
+	switch filepath.Base(full) {
+	case "index.html", "manifest.json":
+		w.Header().Set("Cache-Control", "no-store")
+	default:
+		w.Header().Set("Cache-Control", "public, max-age=3600")
+	}
 	w.WriteHeader(200)
 	_, _ = w.Write(body)
 }

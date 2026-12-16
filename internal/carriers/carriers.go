@@ -210,3 +210,41 @@ func TrackURL(carrierName, trackingNumber string) string {
 	}
 	return ""
 }
+
+// ontracShapeRe: OnTrac numbers have no registry pattern (domain/brand
+// detection only), so plausibility falls back to a shape bound.
+var ontracShapeRe = regexp.MustCompile(`^[A-Za-z0-9]{10,20}$`)
+
+// PlausibleTN reports whether a tracking number fits the claimed carrier's
+// number shapes. This is a hallucination guard, not a second opinion: the
+// model decides WHAT the email says; this only rejects output that cannot
+// be a real number for the claimed carrier (wrong length, wrong charset,
+// digits invented from context). An unknown/empty carrier claim is accepted
+// when ANY registry pattern matches the number.
+func PlausibleTN(carrierName, tn string) bool {
+	if tn == "" {
+		return false
+	}
+	for i := range All {
+		if All[i].Name != carrierName {
+			continue
+		}
+		if len(All[i].TNPATTERNS) == 0 {
+			return ontracShapeRe.MatchString(tn)
+		}
+		for _, pat := range All[i].TNPATTERNS {
+			if pat.FindString(tn) == tn {
+				return true
+			}
+		}
+		return false // claimed a known carrier whose shapes don't fit
+	}
+	for i := range All {
+		for _, pat := range All[i].TNPATTERNS {
+			if pat.FindString(tn) == tn {
+				return true
+			}
+		}
+	}
+	return false
+}

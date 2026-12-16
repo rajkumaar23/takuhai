@@ -1,11 +1,14 @@
-// Package mailbox: IMAP polling — fetch recent messages, parse, upsert.
+// Package mailbox: IMAP polling — fetch recent messages, analyze, upsert.
 //
 // Strategy per poll:
 //   - SEARCH SINCE <checkpoint date> (first run: now - lookback_days)
 //   - fetch each candidate with BODY.PEEK[] (never flips \Seen on the user's
-//     mailbox), parse, and upsert by Message-ID / tracking number.
-//   - checkpoint = today's date after a successful pass, so the same-day
-//     re-sync is cheap and Message-ID dedupe makes replays harmless.
+//     mailbox) and analyze it: AI-first when a model endpoint is configured
+//     (one verdict per email, memoized by Message-ID), with the deterministic
+//     regex path as fallback when the endpoint is unreachable.
+//   - upsert by Message-ID / tracking number; checkpoint = today's date
+//     after a successful pass, so same-day re-syncs are cheap and replays
+//     are harmless.
 //
 // All errors are caught and recorded in sync_state.last_poll_error; the
 // worker never dies.
@@ -34,6 +37,7 @@ import (
 // Stats counts one polling pass.
 type Stats struct {
 	EmailsScanned int
+	Analyzed      int // emails the model gave a verdict on
 	NewShipments  int
 	Updated       int
 	Skipped       int
@@ -118,9 +122,69 @@ func (p *Poller) PollOnce() Stats {
 		}
 		stats.EmailsScanned++
 		parsed := parser.ParseMessage(raw)
-		// Order mail first: retailer confirmations usually carry no tracking
-		// number, so the shipment gate below would drop them — they are the
-		// only source of "what is this package / which order is it".
+
+		// AI-first: the model is the first and only opinion on what this
+		// email contains — one call per email, memoized per Message-ID for
+		// the process lifetime so re-deliveries never re-analyze. The regex
+		// path survives only as the fallback for when the model endpoint is
+		// unreachable (or unconfigured).
+		var analysis *llm.EmailAnalysis
+		if p.llm != nil && !p.aiDone[parsed.MessageID] {
+			aiBody := parsed.BodyText
+			if parsed.BodyHTML != "" && parsed.BodyHTML != parsed.BodyText {
+				aiBody = parsed.BodyText + "\n" + parsed.BodyHTML
+			}
+			analysis = p.llm.AnalyzeEmail(context.Background(),
+				parsed.Subject, aiBody, parsed.Links)
+			if analysis != nil {
+				p.aiDone[parsed.MessageID] = true
+				stats.Analyzed++
+				slog.Info("poll: ai", "subject", parsed.Subject,
+					"shipping", analysis.Shipping, "order", analysis.Order,
+					"carrier", analysis.Carrier, "tn", analysis.TrackingNumber,
+					"title", analysis.Title, "status", analysis.Status)
+			}
+		}
+
+		if analysis != nil {
+			// The model verdict decides everything below.
+			if analysis.Order {
+				stats.OrderMails++
+				_, created, err := d.UpsertOrder(analysisToOrderFact(parsed, analysis))
+				if err != nil {
+					slog.Warn("poll: order upsert failed", "uid", uid, "err", err)
+				} else if created {
+					stats.OrdersNew++
+				}
+			}
+			if !analysis.Shipping {
+				stats.Skipped++
+				continue
+			}
+			// Thin hallucination guard: the number must fit the claimed
+			// carrier's shapes before it can create a tracking row.
+			if !carriers.PlausibleTN(analysis.Carrier, analysis.TrackingNumber) {
+				stats.Skipped++
+				slog.Warn("poll: implausible tracking number rejected",
+					"subject", parsed.Subject, "carrier", analysis.Carrier,
+					"tn", analysis.TrackingNumber)
+				continue
+			}
+			facts := analysisToFact(parsed, analysis)
+			_, created, err := d.RecordEmail(toDBFact(facts))
+			if err != nil {
+				slog.Warn("poll: record failed", "uid", uid, "err", err)
+				continue
+			}
+			if created {
+				stats.NewShipments++
+			} else {
+				stats.Updated++
+			}
+			continue
+		}
+
+		// Fallback: model unreachable/unconfigured — deterministic path.
 		if o := orders.Extract(parsed); o != nil {
 			stats.OrderMails++
 			_, created, err := d.UpsertOrder(toOrderFact(o))
@@ -131,35 +195,6 @@ func (p *Poller) PollOnce() Stats {
 			}
 		}
 		facts := parser.ExtractFacts(parsed)
-		// AI fallback: let the model read the email when the regex found no
-		// tracking number OR no item name. It fills the tracking number only
-		// when absent (never overwriting the regex's), and the item title
-		// whenever the email states one.
-		if p.llm != nil && (facts.TrackingNumber == "" || facts.ItemSummary == "") &&
-			shippingLikely(parsed) && !p.aiDone[parsed.MessageID] {
-			// Give the model every visible text: the plain part can omit
-			// content the HTML part carries (tracking numbers included).
-			aiBody := parsed.BodyText
-			if parsed.BodyHTML != "" && parsed.BodyHTML != parsed.BodyText {
-				aiBody = parsed.BodyText + "\n" + parsed.BodyHTML
-			}
-			if r := p.llm.ExtractShipment(context.Background(),
-				parsed.Subject, aiBody, parsed.Links); r != nil {
-				p.aiDone[parsed.MessageID] = true
-				slog.Info("poll: AI result", "subject", parsed.Subject,
-					"carrier", r.Carrier, "tn", r.TrackingNumber, "title", r.Title)
-				if r.TrackingNumber != "" && facts.TrackingNumber == "" {
-					facts.TrackingNumber = r.TrackingNumber
-					if r.Carrier != "" && r.Carrier != "unknown" {
-						facts.Carrier = r.Carrier
-						facts.CarrierLabel = carriers.LabelFor(r.Carrier)
-					}
-				}
-				if r.Title != "" && facts.ItemSummary == "" {
-					facts.ItemSummary = r.Title
-				}
-			}
-		}
 		if !parser.LooksLikeShipping(facts) {
 			stats.Skipped++
 			// Surface why mail is dropped so near-misses stay visible.
@@ -193,21 +228,6 @@ func (p *Poller) PollOnce() Stats {
 		slog.Warn("poll: scan count bump failed", "err", err)
 	}
 	return stats
-}
-
-// shippingLikely is a permissive pre-filter: does this email look even
-// remotely shipping-related? The model does the real extraction; this only
-// keeps it away from obvious newsletters and verification codes.
-func shippingLikely(p parser.Parsed) bool {
-	text := strings.ToLower(p.Subject + " " + p.BodyText)
-	for _, kw := range []string{"shipped", "shipping", "delivery", "delivering",
-		"tracking", "package", "parcel", "order", "shipment", "carrier",
-		"ups", "fedex", "usps", "dhl"} {
-		if strings.Contains(text, kw) {
-			return true
-		}
-	}
-	return false
 }
 
 // fetchRaw retrieves one message's full RFC822 bytes via BODY.PEEK[]
@@ -270,6 +290,57 @@ func toOrderFact(o *orders.Order) db.OrderFact {
 		SenderDomain:    o.SenderDomain,
 		TrackingNumbers: o.TrackingNumbers,
 	}
+}
+
+// analysisToFact maps a model verdict onto the shipment fact shape the
+// storage layer already speaks.
+func analysisToFact(p parser.Parsed, a *llm.EmailAnalysis) parser.Fact {
+	f := parser.Fact{
+		MessageID:      p.MessageID,
+		Sender:         p.Sender,
+		SenderEmail:    p.SenderEmail,
+		Subject:        p.Subject,
+		EmailDate:      p.DateISO,
+		Carrier:        a.Carrier,
+		CarrierLabel:   carriers.LabelFor(a.Carrier),
+		TrackingNumber: a.TrackingNumber,
+		Status:         a.Status,
+		OrderRef:       a.OrderRef,
+		ItemSummary:    a.Title,
+		ETA:            a.ETA,
+	}
+	if f.Carrier == "" {
+		f.Carrier = "unknown"
+	}
+	return f
+}
+
+// analysisToOrderFact maps a model verdict onto the order fact shape.
+func analysisToOrderFact(p parser.Parsed, a *llm.EmailAnalysis) db.OrderFact {
+	of := db.OrderFact{
+		Retailer:     a.Retailer,
+		OrderRef:     a.OrderRef,
+		Status:       a.Status,
+		MessageID:    p.MessageID,
+		EmailDate:    p.DateISO,
+		SenderDomain: senderDomainOf(p.SenderEmail),
+	}
+	if a.Title != "" {
+		of.Items = []string{a.Title}
+	}
+	if a.TrackingNumber != "" {
+		of.TrackingNumbers = []string{a.TrackingNumber}
+	}
+	return of
+}
+
+func senderDomainOf(senderEmail string) string {
+	addr := strings.ToLower(strings.TrimSpace(senderEmail))
+	at := strings.LastIndex(addr, "@")
+	if at < 0 {
+		return ""
+	}
+	return strings.TrimRight(addr[at+1:], "> ")
 }
 
 // BackfillOrders re-scans the mailbox from the given date and extracts

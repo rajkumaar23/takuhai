@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -238,4 +239,77 @@ func (c *Client) ClassifyStatus(ctx context.Context, carrier, detail string, eve
 		return word
 	}
 	return ""
+}
+
+// ResolveIfNeeded is the startup gate for a partially-configured LLM. The
+// rule it implements is deliberately narrow — fail iff the model is unset
+// AND the endpoint's model list does not contain exactly one model:
+//
+//	AI parsing off (no base URL)    -> no check, no request
+//	model set explicitly            -> no check, no request (explicit wins)
+//	base URL set + model unset      -> GET {base}/models:
+//	    exactly 1 model             -> auto-select it
+//	    0 or 2+ models              -> error (empty/ambiguous)
+//	    unreachable / non-200 / junk -> error (cannot decide)
+//
+// The caller (serve) treats any error as fatal: better a loud boot failure
+// than a silently regex-only tracker.
+func ResolveIfNeeded(baseURL, model, key string) (string, error) {
+	if baseURL == "" {
+		return "", nil // AI parsing off — nothing to decide
+	}
+	if model != "" {
+		return model, nil // explicit config always wins, never queried
+	}
+	return resolveSingleModel(baseURL, key)
+}
+
+// resolveSingleModel queries the OpenAI-compatible model list (GET
+// {baseURL}/models) and returns the single model it exposes. Any other
+// outcome is an error carrying the reason (count, status, parse failure).
+func resolveSingleModel(baseURL, key string) (string, error) {
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, base+"/models", nil)
+	if err != nil {
+		return "", fmt.Errorf("bad LLM base URL %q: %w", baseURL, err)
+	}
+	if key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("cannot reach the LLM endpoint at %s: %w", base, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("LLM endpoint %s/models returned HTTP %d", base, resp.StatusCode)
+	}
+	var list struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
+		return "", fmt.Errorf("LLM endpoint %s/models did not return OpenAI-compatible JSON: %w", base, err)
+	}
+	if len(list.Data) == 0 {
+		return "", fmt.Errorf("LLM endpoint %s/models exposes 0 models", base)
+	}
+	if len(list.Data) == 1 && strings.TrimSpace(list.Data[0].ID) == "" {
+		return "", fmt.Errorf("LLM endpoint %s/models exposes 1 model with an empty id", base)
+	}
+	if len(list.Data) > 1 {
+		ids := make([]string, 0, 5)
+		for i, m := range list.Data {
+			if i == 5 {
+				ids = append(ids, "…")
+				break
+			}
+			ids = append(ids, m.ID)
+		}
+		return "", fmt.Errorf("LLM endpoint %s/models exposes %d models (%s) — set TAKUHAI_LLM_MODEL to pick one",
+			base, len(list.Data), strings.Join(ids, ", "))
+	}
+	return list.Data[0].ID, nil
 }

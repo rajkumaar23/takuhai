@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Takuhai 宅配 — self-hosted delivery tracker</title>
+<meta name="description" content="A self-hosted delivery tracker that watches your shipping emails and your carriers, so your packages update themselves. One Go binary, SQLite, no cloud.">
+<style>
+  :root{
+    --bg:#0a0a0f;
+    --panel:rgba(255,255,255,.045);
+    --panel-hi:rgba(255,255,255,.07);
+    --hairline:rgba(255,255,255,.12);
+    --rim:rgba(255,255,255,.2);
+    --text:rgba(255,255,255,.92);
+    --secondary:rgba(255,255,255,.62);
+    --tertiary:rgba(255,255,255,.38);
+    --blue:#4f8dff;
+    --green:#34c759;
+    --orange:#ff9f0a;
+    --radius:18px;
+  }
+  *{margin:0;padding:0;box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  body{
+    background:var(--bg);color:var(--text);
+    font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","Segoe UI",Roboto,sans-serif;
+    -webkit-font-smoothing:antialiased;line-height:1.5;
+    overflow-x:hidden;
+  }
+  .ambient{position:fixed;inset:0;z-index:-1;pointer-events:none;
+    background:
+      radial-gradient(900px 500px at 15% -10%,rgba(79,141,255,.14),transparent 60%),
+      radial-gradient(800px 500px at 85% 0%,rgba(150,90,255,.10),transparent 60%),
+      radial-gradient(700px 600px at 50% 110%,rgba(52,199,89,.06),transparent 60%);
+  }
+  .wrap{max-width:1060px;margin:0 auto;padding:0 24px}
+
+  /* nav */
+  nav{display:flex;align-items:center;justify-content:space-between;padding:22px 0}
+  .brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:17px;letter-spacing:-.01em}
+  .brand .logo{width:30px;height:30px;border-radius:9px;display:grid;place-items:center;
+    background:linear-gradient(160deg,#2a3550,#141a2a);border:.5px solid var(--rim);
+    box-shadow:inset 0 .5px 0 rgba(255,255,255,.25),0 2px 10px rgba(0,0,0,.4);font-size:15px}
+  .nav-links{display:flex;gap:22px;align-items:center}
+  .nav-links a{color:var(--secondary);text-decoration:none;font-size:14px;font-weight:500}
+  .nav-links a:hover{color:var(--text)}
+  .btn{display:inline-flex;align-items:center;gap:8px;padding:10px 18px;border-radius:12px;
+    font-size:14px;font-weight:600;text-decoration:none;transition:.15s}
+  .btn.primary{background:var(--blue);color:#fff;box-shadow:0 4px 18px rgba(79,141,255,.35)}
+  .btn.primary:hover{filter:brightness(1.1)}
+  .btn.ghost{border:.5px solid var(--hairline);color:var(--text);background:var(--panel)}
+  .btn.ghost:hover{background:var(--panel-hi)}
+
+  /* hero */
+  header{padding:74px 0 40px;text-align:center}
+  .kicker{display:inline-flex;align-items:center;gap:8px;font-size:12.5px;font-weight:600;
+    letter-spacing:.08em;text-transform:uppercase;color:var(--secondary);
+    border:.5px solid var(--hairline);background:var(--panel);border-radius:999px;padding:6px 14px;margin-bottom:26px}
+  h1{font-size:clamp(40px,7vw,64px);font-weight:800;letter-spacing:-.03em;line-height:1.05}
+  h1 .jp{font-weight:600;color:var(--secondary);font-size:.55em;vertical-align:.28em;margin-left:10px;letter-spacing:.02em}
+  .sub{max-width:640px;margin:22px auto 0;font-size:18px;color:var(--secondary);line-height:1.6}
+  .sub strong{color:var(--text);font-weight:600}
+  .cta{display:flex;gap:14px;justify-content:center;margin-top:34px;flex-wrap:wrap}
+
+  /* sections */
+  section{padding:56px 0}
+  .sec-title{font-size:28px;font-weight:700;letter-spacing:-.02em;text-align:center}
+  .sec-sub{text-align:center;color:var(--secondary);margin:10px auto 0;max-width:560px;font-size:15.5px}
+
+  /* features */
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px;margin-top:36px}
+  .feature{background:var(--panel);border:.5px solid var(--hairline);border-radius:var(--radius);
+    padding:24px;box-shadow:inset 0 .5px 0 var(--rim)}
+  .feature .ico{width:38px;height:38px;border-radius:11px;display:grid;place-items:center;font-size:18px;
+    background:var(--panel-hi);border:.5px solid var(--hairline);margin-bottom:14px}
+  .feature h3{font-size:16.5px;font-weight:700;letter-spacing:-.01em;margin-bottom:7px}
+  .feature p{font-size:14px;color:var(--secondary);line-height:1.55}
+
+  /* screenshots */
+  .shots{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px;margin-top:36px}
+  figure.shot{background:var(--panel);border:.5px solid var(--hairline);border-radius:var(--radius);
+    padding:14px;text-align:center}
+  figure.shot img{width:100%;height:auto;border-radius:12px;display:block;
+    border:.5px solid var(--hairline)}
+  figure.shot figcaption{margin-top:12px;font-size:13.5px;color:var(--secondary);font-weight:500}
+
+  /* self-host */
+  .steps{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:16px;margin-top:36px}
+  .step{background:var(--panel);border:.5px solid var(--hairline);border-radius:var(--radius);padding:22px}
+  .step .num{width:28px;height:28px;border-radius:9px;background:var(--blue);color:#fff;
+    display:grid;place-items:center;font-size:13.5px;font-weight:700;margin-bottom:12px}
+  .step h3{font-size:15px;font-weight:700;margin-bottom:6px}
+  .step p{font-size:13.5px;color:var(--secondary)}
+  .step code{background:rgba(255,255,255,.08);border-radius:6px;padding:1.5px 6px;
+    font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
+
+  footer{border-top:.5px solid var(--hairline);padding:34px 0 44px;margin-top:30px;
+    display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;
+    color:var(--tertiary);font-size:13.5px}
+  footer a{color:var(--secondary);text-decoration:none}
+  footer a:hover{color:var(--text)}
+  @media(max-width:640px){.nav-links a:not(.btn){display:none}}
+</style>
+</head>
+<body>
+<div class="ambient"></div>
+<div class="wrap">
+
+  <nav>
+    <div class="brand"><span class="logo">🐴</span>Takuhai<span class="jp" style="font-size:13px;color:var(--tertiary);font-weight:500">宅配</span></div>
+    <div class="nav-links">
+      <a href="#features">Features</a>
+      <a href="#shots">Screenshots</a>
+      <a href="#selfhost">Self-host</a>
+      <a class="btn ghost" href="https://github.com/rajkumaar23/takuhai">GitHub</a>
+    </div>
+  </nav>
+
+  <header>
+    <div class="kicker">Self-hosted · MIT · no cloud</div>
+    <h1>Takuhai<span class="jp">宅配</span></h1>
+    <p class="sub">Every delivery you're waiting on, <strong>one quiet board</strong>. Takuhai watches your shipping
+      emails and your carriers, so packages update themselves — <strong>your data never leaves your network</strong>.</p>
+    <div class="cta">
+      <a class="btn primary" href="https://github.com/rajkumaar23/takuhai">View on GitHub</a>
+      <a class="btn ghost" href="#selfhost">Self-host it</a>
+    </div>
+  </header>
+
+  <section id="features">
+    <h2 class="sec-title">What it does</h2>
+    <p class="sec-sub">Ingestion, tracking, and order context — without handing your packages to a third party.</p>
+    <div class="grid">
+      <div class="feature"><div class="ico">📬</div>
+        <h3>Email-first ingestion</h3>
+        <p>Shipping and order emails become tracked shipments automatically. A local LLM reads each message
+        first; regex is only the fallback. IMAP polled on your cadence.</p></div>
+      <div class="feature"><div class="ico">🛰️</div>
+        <h3>Live tracking, your browser</h3>
+        <p>FedEx, UPS, USPS, Amazon and OnTrac scans are pulled through your own signed-in browser —
+        no API keys, no data-scraping bans, no vendor in the middle.</p></div>
+      <div class="feature"><div class="ico">🧾</div>
+        <h3>Order reconciliation</h3>
+        <p>Shipments link themselves to retailer orders — store, order number, and items — so every card
+        tells you not just where a package is, but what it is.</p></div>
+      <div class="feature"><div class="ico">📅</div>
+        <h3>ETAs &amp; scan-level history</h3>
+        <p>Estimated delivery and the full carrier travel history on every card, refreshed on each
+        tracking pass. Delivered packages archive themselves after two days.</p></div>
+      <div class="feature"><div class="ico">📱</div>
+        <h3>PWA, feels native</h3>
+        <p>Add it to your home screen. Quiet card grid, history sheets, dark and light themes —
+        designed to be glanced at, not stared at.</p></div>
+      <div class="feature"><div class="ico">🔒</div>
+        <h3>Private by design</h3>
+        <p>One static Go binary and a SQLite file. No telemetry, no accounts, no cloud —
+        your packages stay on your hardware.</p></div>
+    </div>
+  </section>
+
+  <section id="shots">
+    <h2 class="sec-title">See it</h2>
+    <p class="sec-sub">The board at a glance, and the scan-level history behind every card.</p>
+    <div class="shots">
+      <figure class="shot"><img src="assets/board.png" alt="Takuhai board — five active deliveries with ETAs, order chips and stage trackers" loading="lazy">
+        <figcaption>The board — every active delivery, one glance</figcaption></figure>
+      <figure class="shot"><img src="assets/history.png" alt="Takuhai history sheet — a UPS shipment's scan-level travel timeline" loading="lazy">
+        <figcaption>History sheet — scan-level carrier travel history</figcaption></figure>
+    </div>
+  </section>
+
+  <section id="selfhost">
+    <h2 class="sec-title">Self-host in minutes</h2>
+    <p class="sec-sub">One binary, one database, optional email + browser integrations.</p>
+    <div class="steps">
+      <div class="step"><div class="num">1</div>
+        <h3>Run the binary</h3>
+        <p>Build with Go or pull the container image. Takuhai serves the UI and creates its
+        SQLite database on first run.</p></div>
+      <div class="step"><div class="num">2</div>
+        <h3>Point it at your mail</h3>
+        <p>Set <code>IMAP_HOST</code>, <code>IMAP_USER</code>, <code>IMAP_PASS</code> and shipping
+        emails start turning into shipments.</p></div>
+      <div class="step"><div class="num">3</div>
+        <h3>Add your browser</h3>
+        <p>Set <code>BRAVE_CDP_URL</code> to a Chromium browser on your network for live carrier
+        tracking through your real session.</p></div>
+    </div>
+  </section>
+
+  <footer>
+    <div>🐴 Takuhai 宅配 — MIT licensed</div>
+    <div><a href="https://github.com/rajkumaar23/takuhai">github.com/rajkumaar23/takuhai</a></div>
+  </footer>
+
+</div>
+</body>
+</html>

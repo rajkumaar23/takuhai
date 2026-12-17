@@ -90,6 +90,23 @@ var All = []Carrier{
 		// login-only; the amazon provider walks order-details → progress-tracker.
 		TrackURL: "https://www.amazon.com/gp/your-account/order-history",
 	},
+	{
+		Name: "aliexpress", Label: "AliExpress",
+		// aliexpress.com is the order RETAILER's domain (like Amazon), never a
+		// carrier sender domain, and the Cainiao tracking number only appears
+		// on the login-only tracking page — so there is no email-side detection
+		// or TN pattern here. The orders module owns AliExpress order mail; the
+		// aliexpress sweeper walks each order's tracking page over CDP.
+		Domains: []string{},
+		Brands:  []string{},
+		// Cainiao numbers vary (CNG…, LP…, last-mile carrier numbers), so no
+		// single shape is trusted; the tracking page is the source of truth.
+		TNPATTERNS: []*regexp.Regexp{},
+		// The tracking page is keyed by ORDER id, not the tracking number; the
+		// server builds the per-order URL from order_ref (see shipOut). This
+		// base is the fallback when no order_ref is attached.
+		TrackURL: "https://www.aliexpress.com/p/tracking/index.html",
+	},
 }
 
 var byDomain = func() map[string]*Carrier {

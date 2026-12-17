@@ -1389,6 +1389,20 @@ func (d *DB) SetTrackingTabID(carrier, tabID string) error {
 	return nil
 }
 
+// ShipmentByTracking returns the shipment for a (carrier, tracking number)
+// pair, or nil when there is none. The unique index on
+// (carrier, tracking_number) makes this the dedupe key for provider-side
+// parcel creation (Amazon discovery, the AliExpress sweep).
+func (d *DB) ShipmentByTracking(carrier, trackingNumber string) (*Shipment, error) {
+	s, err := d.findShipment(
+		"SELECT * FROM shipments WHERE carrier = ? AND tracking_number = ?",
+		carrier, trackingNumber)
+	if err != nil {
+		return nil, err
+	}
+	return s, nil // (nil, nil) when no row matches
+}
+
 // ShipmentOrderRef returns the order_ref stored on the newest shipment that
 // carries the given tracking number (" " when there is none). Browser
 // providers keyed off a tracking number (Amazon Logistics) use it to reach

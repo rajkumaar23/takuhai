@@ -166,6 +166,10 @@ func worker(cfg *config.Config, d *db.DB, poller *mailbox.Poller,
 	// time — the focus-steal this avoids).
 	providers := tracking.ProvidersFor(cfg, d)
 	hasProviders := len(providers) > 0
+	// AliExpress is order-keyed — its tracking number only exists on the
+	// login-only tracking page — so it gets its own sweep instead of a
+	// shipment-keyed provider. Built once to keep its persistent CDP tab.
+	aeSweeper := tracking.NewAliExpressSweeper(cfg, d)
 
 	for {
 		triggered := false
@@ -202,14 +206,25 @@ func worker(cfg *config.Config, d *db.DB, poller *mailbox.Poller,
 					}
 				}
 			}
-			if hasProviders && cfg.TrackEnabled &&
-				now.Sub(lastTrack) >= time.Duration(cfg.TrackPollMinutes)*time.Minute {
-				tstats := tracking.PollTracking(d, cfg, providers)
-				lastTrack = time.Now()
-				if tstats.Checked > 0 {
-					slog.Info("tracking", "checked", tstats.Checked,
-						"updated", tstats.Updated, "errors", tstats.Errors)
+			trackDue := cfg.TrackEnabled &&
+				now.Sub(lastTrack) >= time.Duration(cfg.TrackPollMinutes)*time.Minute
+			if trackDue {
+				if hasProviders {
+					tstats := tracking.PollTracking(d, cfg, providers)
+					if tstats.Checked > 0 {
+						slog.Info("tracking", "checked", tstats.Checked,
+							"updated", tstats.Updated, "errors", tstats.Errors)
+					}
 				}
+				if cfg.BraveCDPURL != "" {
+					astats := aeSweeper.Sweep(d)
+					if astats.Checked > 0 || astats.Created > 0 || astats.Errors > 0 {
+						slog.Info("aliexpress sweep", "checked", astats.Checked,
+							"created", astats.Created, "updated", astats.Updated,
+							"errors", astats.Errors)
+					}
+				}
+				lastTrack = time.Now()
 			}
 			if n, err := d.ArchiveDue(cfg.ArchiveHours); err == nil && n > 0 {
 				slog.Info("archived deliveries", "count", n, "hours", cfg.ArchiveHours)

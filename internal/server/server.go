@@ -158,7 +158,13 @@ func (s *Server) ordersIndex() map[int64]db.Order {
 func (s *Server) shipOut(sh db.Shipment, evCounts map[int64]int,
 	orderIdx map[int64]db.Order, latestEv map[int64]db.TrackingEvent) shipmentOut {
 	var trackURL *string
-	if sh.TrackingNumber != nil && *sh.TrackingNumber != "" {
+	if sh.Carrier == "aliexpress" && sh.OrderRef != nil && *sh.OrderRef != "" {
+		// AliExpress tracking is keyed by ORDER id, not the (Cainiao) tracking
+		// number — build the per-order tracking-page URL from order_ref.
+		u := "https://www.aliexpress.com/p/tracking/index.html?_login=yes&tradeOrderId=" +
+			*sh.OrderRef
+		trackURL = &u
+	} else if sh.TrackingNumber != nil && *sh.TrackingNumber != "" {
 		if u := carriers.TrackURL(sh.Carrier, *sh.TrackingNumber); u != "" {
 			trackURL = &u
 		}

@@ -646,6 +646,21 @@ func (d *DB) DeleteShipment(shipmentID int64) (bool, error) {
 // regardless of carrier (the email pipeline upgrades the label later).
 func (d *DB) AddShipmentManual(carrier, trackingNumber string,
 	orderRef, itemSummary, eta string) (int64, string, error) {
+	return d.addShipmentRow(carrier, trackingNumber, orderRef, itemSummary, eta,
+		"manual", "added manually")
+}
+
+// AddShipmentDiscovered adds a parcel that a carrier's own tracker revealed.
+// Amazon splits orders across shipments and the ship mails often carry no
+// extractable tracking number, so the order's tracker pages (walked over CDP)
+// are the reliable discovery source. Same duplicate guard as AddShipmentManual.
+func (d *DB) AddShipmentDiscovered(carrier, trackingNumber, orderRef, eta string) (int64, string, error) {
+	return d.addShipmentRow(carrier, trackingNumber, orderRef, "", eta,
+		"discovered", "auto-discovered from the carrier's parcel tracker")
+}
+
+func (d *DB) addShipmentRow(carrier, trackingNumber, orderRef, itemSummary,
+	eta, eventKind, eventDetail string) (int64, string, error) {
 	tn := wsRe.ReplaceAllString(strings.TrimSpace(trackingNumber), "")
 	if tn == "" {
 		return 0, "Tracking number is required.", nil
@@ -682,12 +697,12 @@ func (d *DB) AddShipmentManual(carrier, trackingNumber string,
 		carrier, label, tn, "shipped", nullIfEmpty(orderRef), nullIfEmpty(itemSummary),
 		nullIfEmpty(eta), now, now)
 	if err != nil {
-		return 0, "", fmt.Errorf("manual insert: %w", err)
+		return 0, "", fmt.Errorf("shipment insert: %w", err)
 	}
 	sid, _ := res.LastInsertId()
 	if _, err := d.sql.Exec(`INSERT INTO events (shipment_id, kind, detail, at)
-	   VALUES (?,?,?,?)`, sid, "manual", "added manually", now); err != nil {
-		return 0, "", fmt.Errorf("manual event: %w", err)
+	   VALUES (?,?,?,?)`, sid, eventKind, eventDetail, now); err != nil {
+		return 0, "", fmt.Errorf("shipment event: %w", err)
 	}
 	return sid, "", nil
 }

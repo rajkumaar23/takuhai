@@ -7,6 +7,12 @@
 // the shipment already carries (order_ref) and lists a "Track package" link
 // for every parcel in the order. Each link opens that parcel's tracker, where
 // status, ETA and the TBA id are read off the page.
+//
+// One walk covers the whole order: every parcel tracker found answers for the
+// batch's TBAs, and parcels Takuhai does not track yet are discovered and
+// added on the spot — Amazon splits orders across shipments and the ship mails
+// often carry no extractable TBA, so the order's own tracker pages are the
+// reliable discovery source.
 package tracking
 
 import (
@@ -14,9 +20,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"time"
 
+	"github.com/rajkumaar23/takuhai/internal/carriers"
 	"github.com/rajkumaar23/takuhai/internal/cdp"
 	"github.com/rajkumaar23/takuhai/internal/config"
 	"github.com/rajkumaar23/takuhai/internal/db"
@@ -63,14 +71,51 @@ func (p *amazonProvider) Fetch(numbers []string) (map[string]TrackingResult, err
 		slog.Info("cdp browser: none reachable — amazon skipped this cycle")
 		return out, nil
 	}
+	// Group the batch by order number: one walk of an order's tracker pages
+	// answers for every TBA of that order — and reveals parcels Takuhai does
+	// not track yet, which are added on the spot (see discover).
+	var orderIDs []string
+	byOrder := map[string][]string{}
 	for _, tba := range filterNums(numbers, 0) {
-		res, err := p.fetchParcel(tba)
-		if err != nil {
-			slog.Warn("amazon track failed", "tn", tba, "err", err)
+		orderID := ""
+		if p.d != nil {
+			var err error
+			if orderID, err = p.d.ShipmentOrderRef(tba); err != nil {
+				slog.Warn("amazon order ref lookup failed", "tn", tba, "err", err)
+				continue
+			}
+		}
+		if orderID == "" {
+			slog.Warn("amazon track failed", "tn", tba, "err", "no order number stored")
 			continue
 		}
-		out[tba] = res
-		time.Sleep(3 * time.Second) // be polite between parcels
+		if _, seen := byOrder[orderID]; !seen {
+			orderIDs = append(orderIDs, orderID)
+		}
+		byOrder[orderID] = append(byOrder[orderID], tba)
+	}
+	for _, orderID := range orderIDs {
+		wanted := byOrder[orderID]
+		walk, err := p.walkOrder(orderID, wanted)
+		if err != nil {
+			slog.Warn("amazon track failed", "order", orderID, "err", err)
+			continue
+		}
+		for _, tba := range wanted {
+			if res, ok := walk.byTBA[tba]; ok {
+				out[tba] = res
+				continue
+			}
+			if res, ok := walk.mentioned[tba]; ok {
+				out[tba] = res
+				continue
+			}
+			if walk.fallback != nil {
+				out[tba] = *walk.fallback
+			}
+		}
+		p.discover(orderID, walk)
+		time.Sleep(3 * time.Second) // be polite between orders
 	}
 	return out, nil
 }
@@ -84,29 +129,33 @@ const (
 	amazonTrackerTextJS = `(document.body.innerText || '')`
 )
 
-// fetchParcel tracks one Amazon Logistics parcel (TBA number): look up the
-// order it belongs to, walk the order's parcel trackers, and keep the one
-// whose "Tracking ID" matches.
-func (p *amazonProvider) fetchParcel(tba string) (TrackingResult, error) {
-	orderID := ""
-	if p.d != nil {
-		var err error
-		if orderID, err = p.d.ShipmentOrderRef(tba); err != nil {
-			return TrackingResult{}, err
-		}
-	}
-	if orderID == "" {
-		return TrackingResult{}, fmt.Errorf("amazon: no order number stored for %s", tba)
-	}
+// parcelWalk is one order's tracker sweep. byTBA keys each parsed parcel
+// tracker by the TBA the page prints ("Tracking ID:" line); mentioned keys a
+// batch TBA whose text the tracker's page carried (the pre-TBA-line
+// matching); fallback is the first tracker that parsed, for a known TBA no
+// tracker printed.
+type parcelWalk struct {
+	byTBA     map[string]TrackingResult
+	mentioned map[string]TrackingResult
+	fallback  *TrackingResult
+}
 
+// walkOrder opens the order's order-details page, lists its parcel trackers
+// and reads every one of them. The order's trackers answer for the whole
+// batch — anything they reveal beyond it is for discover to add.
+func (p *amazonProvider) walkOrder(orderID string, wanted []string) (parcelWalk, error) {
+	walk := parcelWalk{
+		byTBA:     map[string]TrackingResult{},
+		mentioned: map[string]TrackingResult{},
+	}
 	ctx := context.Background()
 	tab, err := p.tab.getTab(ctx)
 	if err != nil {
-		return TrackingResult{}, err
+		return walk, err
 	}
 	sess, err := cdp.NewSession(ctx, mStr(tab, "webSocketDebuggerUrl"))
 	if err != nil {
-		return TrackingResult{}, fmt.Errorf("cdp session: %w", err)
+		return walk, fmt.Errorf("cdp session: %w", err)
 	}
 	defer sess.Close() // the tab stays open for the next fetch
 
@@ -114,7 +163,7 @@ func (p *amazonProvider) fetchParcel(tba string) (TrackingResult, error) {
 	// an SPA that renders the Track-package links asynchronously, so poll
 	// until they appear instead of reading the DOM the instant we navigate.
 	if err := p.navigate(sess, amazonOrderDetailsBase+orderID); err != nil {
-		return TrackingResult{}, err
+		return walk, err
 	}
 	var trackURLs []string
 	for i := 0; i < 8; i++ { // up to ~24s for the SPA to render its links
@@ -125,42 +174,87 @@ func (p *amazonProvider) fetchParcel(tba string) (TrackingResult, error) {
 		}
 	}
 	if len(trackURLs) == 0 {
-		return TrackingResult{}, fmt.Errorf("amazon: no parcel trackers for order %s", orderID)
+		return walk, fmt.Errorf("amazon: no parcel trackers for order %s", orderID)
 	}
 
-	// Step 2 — open each parcel tracker and keep the one whose "Tracking ID"
-	// matches. A single-parcel order has exactly one; a multi-parcel order is
-	// disambiguated by the TBA printed on the tracker.
-	var fallback TrackingResult
-	var haveFallback bool
+	// Step 2 — open every parcel tracker and read it. A single-parcel order
+	// has exactly one; a multi-parcel order is covered in one sweep, so no
+	// per-TBA navigation round-trips.
 	for _, u := range trackURLs {
 		if err := p.navigate(sess, u); err != nil {
 			continue
 		}
 		var txt string
 		var res TrackingResult
+		var tba string
 		var ok bool
 		for i := 0; i < 8; i++ { // up to ~24s for the tracker to render
 			time.Sleep(3 * time.Second)
 			txt = p.evalText(sess)
-			if res, ok = parseAmazonTracker(txt); ok {
+			res, tba, ok = parseAmazonTracker(txt)
+			if ok {
 				break
 			}
 		}
 		if !ok {
 			continue
 		}
-		if strings.Contains(txt, tba) {
-			return res, nil
+		if tba != "" {
+			if _, seen := walk.byTBA[tba]; !seen {
+				walk.byTBA[tba] = res
+			}
 		}
-		if !haveFallback {
-			fallback, haveFallback = res, true
+		for _, w := range wanted {
+			if _, seen := walk.mentioned[w]; !seen && strings.Contains(txt, w) {
+				walk.mentioned[w] = res
+			}
+		}
+		if walk.fallback == nil {
+			r := res
+			walk.fallback = &r
 		}
 	}
-	if haveFallback {
-		return fallback, nil
+	if len(walk.byTBA) == 0 && walk.fallback == nil {
+		return walk, fmt.Errorf("amazon: no tracker rendered for order %s", orderID)
 	}
-	return TrackingResult{}, fmt.Errorf("amazon: tracker did not render for %s", tba)
+	return walk, nil
+}
+
+// discover adds the order's parcels that Takuhai does not track yet: a tracker
+// page printed a TBA with no shipment row behind it. The row carries the
+// order_ref (so the next pass can walk it) and the parsed result is applied
+// immediately. The PlausibleTN check is the same hallucination guard the mail
+// pipeline uses — the page text is the source, but the shape must still fit.
+func (p *amazonProvider) discover(orderID string, walk parcelWalk) {
+	if p.d == nil {
+		return
+	}
+	tbas := make([]string, 0, len(walk.byTBA))
+	for tba := range walk.byTBA {
+		tbas = append(tbas, tba)
+	}
+	sort.Strings(tbas) // deterministic log/row order
+	for _, tba := range tbas {
+		if !carriers.PlausibleTN("amazon", tba) {
+			slog.Warn("amazon: implausible discovered tracking number skipped", "tn", tba)
+			continue
+		}
+		res := walk.byTBA[tba]
+		sid, msg, err := p.d.AddShipmentDiscovered("amazon", tba, orderID, res.ETA)
+		if err != nil {
+			slog.Warn("amazon: discovered parcel insert failed", "tn", tba, "err", err)
+			continue
+		}
+		if msg != "" { // duplicate guard: already tracked
+			continue
+		}
+		if _, err := p.d.ApplyTracking(sid, res, "shipped"); err != nil {
+			slog.Warn("amazon: discovered parcel apply failed", "tn", tba, "err", err)
+			continue
+		}
+		slog.Info("amazon: discovered new parcel", "tn", tba, "order", orderID,
+			"status", res.Status, "detail", res.Detail)
+	}
 }
 
 func (p *amazonProvider) navigate(sess *cdp.Session, url string) error {
@@ -190,8 +284,9 @@ func (p *amazonProvider) evalText(sess *cdp.Session) string {
 // parseAmazonTracker reads a progress-tracker page. It leads with the ETA
 // ("Arriving …"), then the current status, then the stage timeline, and prints
 // the carrier and the TBA tracking id. Returns ok=false when the page carries
-// none of those (still rendering, or a redirect).
-func parseAmazonTracker(txt string) (TrackingResult, bool) {
+// none of those (still rendering, or a redirect); the tracking id is "" when
+// the page prints no "Tracking ID:" line (e.g. item-level trackers).
+func parseAmazonTracker(txt string) (TrackingResult, string, bool) {
 	var etaText, statusText, trackingID string
 	lines := strings.Split(txt, "\n")
 	for i, ln := range lines {
@@ -214,7 +309,7 @@ func parseAmazonTracker(txt string) (TrackingResult, bool) {
 		}
 	}
 	if etaText == "" && statusText == "" && trackingID == "" {
-		return TrackingResult{}, false
+		return TrackingResult{}, "", false
 	}
 	detail := statusText
 	if etaText != "" {
@@ -227,7 +322,7 @@ func parseAmazonTracker(txt string) (TrackingResult, bool) {
 		Status: MapStatusText(statusText, detail),
 		Detail: detail,
 		ETA:    amazonETAToISO(etaText),
-	}, true
+	}, trackingID, true
 }
 
 // amazonETAToISO converts the tracker's "Arriving …" phrasing to YYYY-MM-DD:

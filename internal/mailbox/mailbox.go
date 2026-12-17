@@ -120,8 +120,14 @@ func (p *Poller) PollOnce() Stats {
 		if len(raw) == 0 {
 			continue
 		}
-		stats.EmailsScanned++
 		parsed := parser.ParseMessage(raw)
+		// Count each email once, ever: the same-day window is re-fetched on
+		// every pass, so counting fetches would inflate the counter ~260x/day.
+		if isNew, err := d.MarkScanned(parsed.MessageID); err != nil {
+			slog.Warn("poll: scan dedupe failed", "uid", uid, "err", err)
+		} else if isNew {
+			stats.EmailsScanned++
+		}
 
 		// AI-first: the model is the first and only opinion on what this
 		// email contains — one call per email, memoized per Message-ID for
@@ -380,8 +386,12 @@ func (p *Poller) BackfillOrders(since time.Time) Stats {
 		if err != nil || len(raw) == 0 {
 			continue
 		}
-		stats.EmailsScanned++
 		parsed := parser.ParseMessage(raw)
+		if isNew, err := d.MarkScanned(parsed.MessageID); err != nil {
+			slog.Warn("backfill-orders: scan dedupe failed", "err", err)
+		} else if isNew {
+			stats.EmailsScanned++
+		}
 		o := orders.Extract(parsed)
 		if o == nil {
 			continue

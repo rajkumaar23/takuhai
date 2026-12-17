@@ -5,6 +5,15 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Takuhai 宅配 — self-hosted delivery tracker</title>
 <meta name="description" content="A self-hosted delivery tracker that watches your shipping emails and your carriers, so your packages update themselves. One Go binary, SQLite, no cloud.">
+<link rel="icon" type="image/png" href="assets/favicon-32.png">
+<link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Takuhai 宅配 — self-hosted delivery tracker">
+<meta property="og:description" content="Every delivery you're waiting on, one quiet board. Go + SQLite, email-first ingestion, live tracking through your own browser. No cloud, no accounts.">
+<meta property="og:url" content="https://takuhai.rajkumaar.co.in/">
+<meta property="og:image" content="https://takuhai.rajkumaar.co.in/social-preview.png">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://takuhai.rajkumaar.co.in/social-preview.png">
 <style>
   :root{
     --bg:#0a0a0f;
@@ -41,7 +50,9 @@
   .brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:17px;letter-spacing:-.01em}
   .brand .logo{width:30px;height:30px;border-radius:9px;display:grid;place-items:center;
     background:linear-gradient(160deg,#2a3550,#141a2a);border:.5px solid var(--rim);
-    box-shadow:inset 0 .5px 0 rgba(255,255,255,.25),0 2px 10px rgba(0,0,0,.4);font-size:15px}
+    box-shadow:inset 0 .5px 0 rgba(255,255,255,.25),0 2px 10px rgba(0,0,0,.4);overflow:hidden}
+  .brand .logo img{width:100%;height:100%;object-fit:cover;display:block}
+  .foot-logo{width:18px;height:18px;border-radius:5px;vertical-align:-4px;margin-right:7px}
   .nav-links{display:flex;gap:22px;align-items:center}
   .nav-links a{color:var(--secondary);text-decoration:none;font-size:14px;font-weight:500}
   .nav-links a:hover{color:var(--text)}
@@ -108,7 +119,7 @@
 <div class="wrap">
 
   <nav>
-    <div class="brand"><span class="logo">🐴</span>Takuhai<span class="jp" style="font-size:13px;color:var(--tertiary);font-weight:500">宅配</span></div>
+    <div class="brand"><span class="logo"><img src="mascot.png" alt="Takuhai mascot"></span>Takuhai<span class="jp" style="font-size:13px;color:var(--tertiary);font-weight:500">宅配</span></div>
     <div class="nav-links">
       <a href="#features">Features</a>
       <a href="#shots">Screenshots</a>
@@ -190,7 +201,7 @@
   </section>
 
   <footer>
-    <div>🐴 Takuhai 宅配 — MIT licensed</div>
+    <div><img class="foot-logo" src="mascot.png" alt="">Takuhai 宅配 — MIT licensed</div>
     <div><a href="https://github.com/rajkumaar23/takuhai">github.com/rajkumaar23/takuhai</a></div>
   </footer>
 

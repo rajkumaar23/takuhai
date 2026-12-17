@@ -241,11 +241,33 @@ CREATE TABLE IF NOT EXISTS tracking_tabs (
     tab_id TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS scanned_messages (
+    message_id TEXT PRIMARY KEY,
+    first_seen_at TEXT NOT NULL
+);
 `
 
 func (d *DB) init() error {
+	// One-time migration (v0.13.8): the scan counter used to count every
+	// re-fetch — the poll window is same-day and every pass re-scanned the
+	// same mail, inflating "emails scanned" ~260x/day. From here on each
+	// Message-ID is counted once (scanned_messages). Detect a legacy DB
+	// (table absent) BEFORE the schema creates it, then reset the counter.
+	var probe int
+	hasDedupeTable := d.sql.QueryRow(`SELECT 1 FROM sqlite_master
+	    WHERE type='table' AND name='scanned_messages'`).Scan(&probe) == nil
 	if _, err := d.sql.Exec(schema); err != nil {
 		return fmt.Errorf("schema: %w", err)
+	}
+	if !hasDedupeTable {
+		res, err := d.sql.Exec(`UPDATE sync_state SET emails_scanned = 0`)
+		if err != nil {
+			return fmt.Errorf("scan-counter reset: %w", err)
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			slog.Info("db: reset legacy emails_scanned counter (dedupe by Message-ID)",
+				"accounts", n)
+		}
 	}
 	// Idempotent migrations for columns added after the first release.
 	// order_id links a shipment to its retailer order (see internal/orders).
@@ -886,6 +908,22 @@ func (d *DB) SetSyncState(account string, fields map[string]any) error {
 	_, err := d.sql.Exec("INSERT INTO sync_state ("+strings.Join(cols, ", ")+
 		") VALUES ("+placeholders+")", args...)
 	return err
+}
+
+// MarkScanned records a Message-ID as seen and reports whether this is the
+// first time (true = new mail, count it). Idempotent per Message-ID, so a
+// re-delivered or re-fetched email never inflates the scan counter.
+func (d *DB) MarkScanned(messageID string) (bool, error) {
+	if messageID == "" {
+		return false, nil // unattributable mail: don't count, don't store
+	}
+	res, err := d.sql.Exec(`INSERT INTO scanned_messages (message_id, first_seen_at)
+	    VALUES (?,?) ON CONFLICT(message_id) DO NOTHING`, messageID, UTCNowISO())
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n == 1, nil
 }
 
 // BumpScanCounts atomically adds to the per-account scan counters.

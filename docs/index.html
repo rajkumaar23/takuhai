@@ -73,6 +73,10 @@
   .sub{max-width:640px;margin:22px auto 0;font-size:18px;color:var(--secondary);line-height:1.6}
   .sub strong{color:var(--text);font-weight:600}
   .cta{display:flex;gap:14px;justify-content:center;margin-top:34px;flex-wrap:wrap}
+  .hero-banner{margin:52px auto 0;max-width:880px}
+  .hero-banner img{width:100%;height:auto;display:block;border-radius:18px;
+    border:.5px solid var(--hairline);
+    box-shadow:0 24px 80px rgba(79,141,255,.16),0 8px 32px rgba(0,0,0,.5)}
 
   /* sections */
   section{padding:56px 0}
@@ -137,6 +141,9 @@
       <a class="btn primary" href="https://github.com/rajkumaar23/takuhai">View on GitHub</a>
       <a class="btn ghost" href="#selfhost">Self-host it</a>
     </div>
+    <div class="hero-banner">
+      <img src="social-preview.png" alt="Takuhai key visual — the mascot sprinting between tracking cards">
+    </div>
   </header>
 
   <section id="features">
@@ -149,8 +156,8 @@
         first; regex is only the fallback. IMAP polled on your cadence.</p></div>
       <div class="feature"><div class="ico">🛰️</div>
         <h3>Live tracking, your browser</h3>
-        <p>FedEx, UPS, USPS, Amazon and OnTrac scans are pulled through your own signed-in browser —
-        no API keys, no data-scraping bans, no vendor in the middle.</p></div>
+        <p>FedEx, UPS, USPS and Amazon Logistics scans come through your own signed-in browser;
+        OnTrac over its keyless public API. No API keys, no data-scraping bans, no vendor in the middle.</p></div>
       <div class="feature"><div class="ico">🧾</div>
         <h3>Order reconciliation</h3>
         <p>Shipments link themselves to retailer orders — store, order number, and items — so every card

@@ -6,6 +6,16 @@
 
 Takuhai (宅配 — Japanese for "home delivery") watches your shipments and keeps a live list of everything on its way: tracking number, carrier, ETA, one-tap tracking link, and the full scan-by-scan travel history. When a package is delivered it **soft-archives itself 48 hours later** — gone from the main view, recoverable from the archive, never silently destroyed.
 
+## Screenshots
+
+**The board** — active deliveries sorted by ETA, each card with its carrier, order chip, ETA, and stage tracker:
+
+![Takuhai board](docs/assets/board.png)
+
+**History sheet** — the scan-level carrier travel history behind every card:
+
+![Takuhai history sheet](docs/assets/history.png)
+
 ## Features
 
 - **One page, all orders** — active shipments sorted by ETA, a delivered section with the auto-archive countdown, and a collapsible archive.

@@ -20,6 +20,7 @@ import (
 
 	"github.com/rajkumaar23/takuhai/internal/config"
 	"github.com/rajkumaar23/takuhai/internal/db"
+	"github.com/rajkumaar23/takuhai/internal/llm"
 	"github.com/rajkumaar23/takuhai/internal/mailbox"
 	"github.com/rajkumaar23/takuhai/internal/orders"
 	"github.com/rajkumaar23/takuhai/internal/parser"
@@ -71,6 +72,20 @@ func webDir() string {
 // serve runs the HTTP server plus the background worker (IMAP polling,
 // carrier tracking, archive sweep) with graceful shutdown.
 func serve(cfg *config.Config) {
+	// Fail fast on an ambiguous LLM setup: when the model is unset, the
+	// endpoint must expose exactly one model (auto-selected); zero, many,
+	// or an unreachable endpoint is a loud boot failure, not a silently
+	// regex-only tracker. Explicit model => no check at all.
+	m, err := llm.ResolveIfNeeded(cfg.LLMBaseURL, cfg.LLMModel, cfg.LLMKey)
+	if err != nil {
+		slog.Error("takuhai: LLM startup check failed", "err", err)
+		os.Exit(1)
+	}
+	if m != "" && m != cfg.LLMModel {
+		slog.Info("llm: auto-selected the endpoint's only model", "model", m)
+	}
+	cfg.LLMModel = m
+
 	d := openDB(cfg)
 	defer d.Close()
 

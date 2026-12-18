@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -127,7 +128,34 @@ const (
 		.filter(a => /track package/i.test(a.textContent || '') && /progress-tracker/i.test(a.href))
 		.map(a => a.href))`
 	amazonTrackerTextJS = `(document.body.innerText || '')`
+	// Structured read of the progress-tracker page. innerText EXCLUDES the
+	// hidden "See all updates" modal, so the scan history (date / time /
+	// message / location leaves, newest first) is only reachable through the
+	// DOM. The promise slot carries "Arriving <eta>" while a parcel is on the
+	// road and the delivered heading ("Delivered <date>") once it lands —
+	// the h1 main-status heading exists only on the in-transit shape.
+	amazonTrackerDOMJS = `JSON.stringify({
+		promise: ((document.querySelector('.pt-promise-main-slot')||{}).textContent||'').trim(),
+		heading: ((document.querySelector('h1.pt-status-main-status')||{}).textContent||'').trim(),
+		updates: [...document.querySelectorAll('.tracking-events-modal-inner span')]
+			.filter(e => /tracking-event-(date|time|message|location)(\s|$)/.test(e.className||''))
+			.map(e => ({c: e.className, t: (e.textContent||'').trim()}))
+			.filter(x => x.t)
+	})`
 )
+
+// amazonDOM is the structured read of a tracker page; amazonLeaf is one
+// modal span (class suffix decides date / time / message / location).
+type amazonDOM struct {
+	Promise string       `json:"promise"`
+	Heading string       `json:"heading"`
+	Updates []amazonLeaf `json:"updates"`
+}
+
+type amazonLeaf struct {
+	Class string `json:"c"`
+	Text  string `json:"t"`
+}
 
 // parcelWalk is one order's tracker sweep. byTBA keys each parsed parcel
 // tracker by the TBA the page prints ("Tracking ID:" line); mentioned keys a
@@ -191,7 +219,7 @@ func (p *amazonProvider) walkOrder(orderID string, wanted []string) (parcelWalk,
 		for i := 0; i < 8; i++ { // up to ~24s for the tracker to render
 			time.Sleep(3 * time.Second)
 			txt = p.evalText(sess)
-			res, tba, ok = parseAmazonTracker(txt)
+			res, tba, ok = parseAmazonPage(txt, p.evalDOM(sess))
 			if ok {
 				break
 			}
@@ -281,6 +309,26 @@ func (p *amazonProvider) evalText(sess *cdp.Session) string {
 	return fmt.Sprint(mustEval(sess, ectx, amazonTrackerTextJS))
 }
 
+// evalDOM reads the structured fields (promise slot, main-status heading and
+// the hidden updates-modal leaves). nil when the read or its JSON fails —
+// callers fall back to the innerText parse.
+func (p *amazonProvider) evalDOM(sess *cdp.Session) *amazonDOM {
+	ectx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	raw := fmt.Sprint(mustEval(sess, ectx, amazonTrackerDOMJS))
+	var dom amazonDOM
+	if json.Unmarshal([]byte(raw), &dom) != nil {
+		return nil
+	}
+	return &dom
+}
+
+// amznHeadingRe matches the tracker's status heading lines. The delivered
+// page has no "Arriving …" line at all, so the heading scan is the only way
+// to its status ("Delivered December 17"); the in-transit heading always
+// precedes the stage timeline, so first-match is the heading, not a stage.
+var amznHeadingRe = regexp.MustCompile(`(?i)^(delivered|out for delivery|shipped|delayed|cancelled|returned)\b`)
+
 // parseAmazonTracker reads a progress-tracker page. It leads with the ETA
 // ("Arriving …"), then the current status, then the stage timeline, and prints
 // the carrier and the TBA tracking id. Returns ok=false when the page carries
@@ -308,6 +356,16 @@ func parseAmazonTracker(txt string) (TrackingResult, string, bool) {
 			trackingID = strings.TrimSpace(t[len("tracking id:"):])
 		}
 	}
+	if statusText == "" && etaText == "" {
+		// No ETA line: the delivered shape carries the status as a bare
+		// heading ("Delivered December 17") with no "Arriving …" above it.
+		for _, ln := range lines {
+			if t := strings.TrimSpace(ln); t != "" && amznHeadingRe.MatchString(t) {
+				statusText = t
+				break
+			}
+		}
+	}
 	if etaText == "" && statusText == "" && trackingID == "" {
 		return TrackingResult{}, "", false
 	}
@@ -323,6 +381,137 @@ func parseAmazonTracker(txt string) (TrackingResult, string, bool) {
 		Detail: detail,
 		ETA:    amazonETAToISO(etaText),
 	}, trackingID, true
+}
+
+// parseAmazonPage merges the DOM read with the innerText read. The DOM is
+// authoritative when it carries any signal — the hidden "See all updates"
+// modal (the scan history) exists only there — and innerText keeps the page
+// parseable when Amazon reshapes the DOM. The tracking id always comes from
+// innerText (the visible "Tracking ID:" line).
+func parseAmazonPage(txt string, dom *amazonDOM) (TrackingResult, string, bool) {
+	res, tba, ok := parseAmazonTracker(txt)
+	if dom == nil {
+		return res, tba, ok
+	}
+	promise := strings.TrimSpace(dom.Promise)
+	statusText := strings.TrimSpace(dom.Heading)
+	etaText := ""
+	if low := strings.ToLower(promise); strings.HasPrefix(low, "arriving ") {
+		etaText = strings.TrimSpace(promise[len("arriving "):])
+	} else if promise != "" && statusText == "" {
+		// Delivered shape: no h1 heading — the promise slot carries it.
+		statusText = promise
+	}
+	events := amazonEventsFromLeaves(dom.Updates)
+	if statusText == "" && etaText == "" && len(events) == 0 {
+		return res, tba, ok // DOM shape unknown — the innerText verdict stands
+	}
+	detail := statusText
+	if etaText != "" {
+		detail = "Arriving " + etaText
+		if statusText != "" {
+			detail += " · " + statusText
+		}
+	}
+	return TrackingResult{
+		Status: MapStatusText(statusText, detail),
+		Detail: detail,
+		Events: events,
+		ETA:    amazonETAToISO(etaText),
+	}, tba, true
+}
+
+// amazonEventsFromLeaves groups the updates modal's leaf spans (DOM order,
+// newest first) into scan events. The page prints one date leaf per DAY and
+// every scan of that day beneath it: a date leaf switches the current day,
+// a time leaf arms the next scan's clock, a message leaf completes it, and a
+// location leaf attaches to the event just completed. Events without a
+// message are chrome, not scans. At follows the UPS convention: local wall
+// time as YYYY-MM-DDTHH:MM, T00:00 when the page prints no time.
+func amazonEventsFromLeaves(leaves []amazonLeaf) []db.TrackingEventIn {
+	var out []db.TrackingEventIn
+	curDate := ""
+	var pendDesc, pendHH, pendMM string
+	havePend := false
+	flush := func() {
+		if !havePend || strings.TrimSpace(pendDesc) == "" {
+			return // nothing complete, or a date/time pair without a scan
+		}
+		hh, mm := pendHH, pendMM
+		if hh == "" {
+			hh, mm = "00", "00" // date-only scan
+		}
+		at := ""
+		if day := amazonDayToISO(curDate); day != "" {
+			at = day + "T" + hh + ":" + mm
+		}
+		out = append(out, db.TrackingEventIn{
+			At:          at,
+			Description: strings.TrimSpace(pendDesc),
+		})
+		havePend = false
+		pendDesc, pendHH, pendMM = "", "", ""
+	}
+	for _, l := range leaves {
+		t := strings.TrimSpace(l.Text)
+		if t == "" {
+			continue
+		}
+		cls := l.Class
+		switch {
+		case strings.HasSuffix(cls, "tracking-event-date"):
+			flush()
+			curDate = t
+		case strings.HasSuffix(cls, "tracking-event-time"):
+			flush()
+			pendHH, pendMM = amazonClock(t)
+			havePend = true
+		case strings.HasSuffix(cls, "tracking-event-message"):
+			flush()
+			pendDesc = t
+			havePend = true
+		case strings.HasSuffix(cls, "tracking-event-location"):
+			flush()
+			if len(out) > 0 {
+				out[len(out)-1].Location = t
+			}
+		}
+	}
+	flush()
+	return out
+}
+
+// amazonDayToISO extracts "Month D" from a modal date line ("Thursday,
+// December 17") and converts it like an ETA phrase — the page prints no
+// year, so the current year is assumed (same convention as amazonETAToISO).
+var amznMonthDayRe = regexp.MustCompile(`([A-Za-z]{3,9})\.?\s+(\d{1,2})\b`)
+
+func amazonDayToISO(s string) string {
+	m := amznMonthDayRe.FindStringSubmatch(strings.TrimSpace(s))
+	if m == nil {
+		return ""
+	}
+	return amazonETAToISO(m[1] + " " + m[2])
+}
+
+// amazonClock converts a modal time line ("8:10 PM") to a 24-hour HH:MM
+// pair; anything unrecognizable lands on 00:00 (the UPS convention).
+var amznClockRe = regexp.MustCompile(`(\d{1,2}):(\d{2})\s*([AaPp]\.?[Mm])?`)
+
+func amazonClock(s string) (string, string) {
+	m := amznClockRe.FindStringSubmatch(strings.TrimSpace(s))
+	if m == nil {
+		return "00", "00"
+	}
+	h := 0
+	fmt.Sscanf(m[1], "%d", &h)
+	ampm := strings.ToUpper(m[3]) // "" | "PM" | "P.M" | "AM" | …
+	if strings.HasPrefix(ampm, "P") && h != 12 {
+		h += 12
+	} else if strings.HasPrefix(ampm, "A") && h == 12 {
+		h = 0
+	}
+	return fmt.Sprintf("%02d", h), m[2]
 }
 
 // amazonETAToISO converts the tracker's "Arriving …" phrasing to YYYY-MM-DD:

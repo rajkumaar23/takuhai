@@ -2,6 +2,11 @@
 
 ![Takuhai](docs/social-preview.png)
 
+[![Live site](https://img.shields.io/badge/Live%20site-takuhai.rajkumaar.co.in-8B5CF6)](https://takuhai.rajkumaar.co.in/)
+![Self-hosted](https://img.shields.io/badge/Deployment-one%20Go%20binary%20%C2%B7%20SQLite-1E88E5)
+![Go 1.27](https://img.shields.io/badge/Go-1.27-00ADD8?logo=go&logoColor=white)
+[![License MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
 **All your upcoming deliveries on one page.** A self-hosted delivery tracker written in Go — one static binary, SQLite storage, no external services required.
 
 Takuhai (宅配 — Japanese for "home delivery") watches your shipments and keeps a live list of everything on its way: tracking number, carrier, ETA, one-tap tracking link, and the full scan-by-scan travel history. When a package is delivered it **soft-archives itself 48 hours later** — gone from the main view, recoverable from the archive, never silently destroyed.

@@ -124,6 +124,17 @@ func etaDateToISO(s string) string {
 			return fmt.Sprintf("%04d-%02d-%02d", yr, mo, d)
 		}
 	}
+	// Day-first ("28 December 2026") MUST be tried before etaMonthRe: the
+	// month-first regex would otherwise read "December 2026" as month=Dec,
+	// day=20 (year assumed = current).
+	if m := uspsEtaDayFirstRe.FindStringSubmatch(s); m != nil {
+		mo := etaMonths[strings.ToLower(m[2])]
+		d, _ := strconv.Atoi(m[1])
+		yr, _ := strconv.Atoi(m[3])
+		if mo >= 1 && mo <= 12 && d >= 1 && d <= 31 && yr >= 2000 && yr <= 2100 {
+			return fmt.Sprintf("%04d-%02d-%02d", yr, mo, d)
+		}
+	}
 	if m := etaMonthRe.FindStringSubmatch(s); m != nil {
 		mo := etaMonths[strings.ToLower(m[1])]
 		d, _ := strconv.Atoi(m[2])
@@ -368,6 +379,10 @@ var uspsMonths = map[string]int{
 var (
 	uspsExpectRe = regexp.MustCompile(`(?i)Expected Delivery on\s+([A-Za-z]+ \d{1,2} [A-Za-z]+ \d{4}(?:\s+by \d{1,2}:\d{2}\s*[ap]m)?)`)
 	uspsDescRe   = regexp.MustCompile(`(?i)Expected Delivery on\s+[A-Za-z]+ \d{1,2} [A-Za-z]+ \d{4}(?:\s+by \d{1,2}:\d{2}\s*[ap]m)?\s*(.+?)\s*(?:Get More|Out of USPS Tracking|USPS Tracking Plus)`)
+	// Day-first form ("28 December 2026") and the time glued after the ETA
+	// date ("by 9:00pm") — new (Dec 2026) USPS ETA widget.
+	uspsEtaDayFirstRe = regexp.MustCompile(`(?i)\b(\d{1,2})\s+(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{4})\b`)
+	uspsEtaTimeRe     = regexp.MustCompile(`(?i)^\s*(?:by|at)\s+\d{1,2}:\d{2}\s*[ap]\.?\s*m\.?`)
 )
 
 // ParseUSPSSummary parses the rendered USPS summary page.
@@ -381,16 +396,50 @@ func ParseUSPSSummary(text string) (pageSummary, bool) {
 	if m := uspsDescRe.FindStringSubmatch(text); m != nil {
 		desc = strings.TrimSpace(m[1])
 	}
+	if desc != "" {
+		detail := desc
+		eta := ""
+		if m := uspsExpectRe.FindStringSubmatch(text); m != nil {
+			detail = strings.TrimSpace(m[1]) + " — " + desc
+			eta = etaDateToISO(m[1])
+		}
+		return pageSummary{StatusText: desc, Detail: detail, ETA: eta}, true
+	}
+	// New USPS widget (Dec 2026): "Expected Delivery by MONDAY 28 December
+	// 2026 by 9:00pm" — every token on its own innerText line, so the
+	// single-line regexes above can never match. Collapse whitespace and
+	// slice the block out positionally instead.
+	flat := strings.Join(strings.Fields(text), " ")
+	i := strings.Index(strings.ToLower(flat), "expected delivery ")
+	if i < 0 {
+		return pageSummary{}, false
+	}
+	rest := flat[i:]
+	lrest := strings.ToLower(rest)
+	for _, stop := range []string{"get more", "out of usps tracking", "usps tracking plus"} {
+		if j := strings.Index(lrest, stop); j > 0 {
+			rest = rest[:j]
+			lrest = lrest[:j]
+		}
+	}
+	loc := uspsEtaDayFirstRe.FindStringIndex(rest)
+	if loc == nil {
+		loc = etaMonthRe.FindStringIndex(rest)
+	}
+	if loc == nil {
+		return pageSummary{}, false
+	}
+	dateRaw := rest[loc[0]:loc[1]]
+	after := rest[loc[1]:]
+	// A time glued right after the date ("by 9:00pm") belongs to the ETA.
+	if m := uspsEtaTimeRe.FindStringIndex(after); m != nil && m[0] == 0 {
+		after = after[m[1]:]
+	}
+	desc = strings.TrimSpace(after)
 	if desc == "" {
 		return pageSummary{}, false
 	}
-	detail := desc
-	eta := ""
-	if m := uspsExpectRe.FindStringSubmatch(text); m != nil {
-		detail = strings.TrimSpace(m[1]) + " — " + desc
-		eta = etaDateToISO(m[1])
-	}
-	return pageSummary{StatusText: desc, Detail: detail, ETA: eta}, true
+	return pageSummary{StatusText: desc, Detail: dateRaw + " — " + desc, ETA: etaDateToISO(dateRaw)}, true
 }
 
 // ParseUSPSHistoryText parses the expanded USPS scan history from the RAW

@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Takuhai CDP port-forward relay (macOS LaunchAgent).
+
+  Chromium (since ~2026 builds) binds the remote-debugging-port flag to
+  127.0.0.1 ONLY — the remote-debugging-address flag is ignored. Takuhai on
+  the LAN therefore cannot reach the browser directly. This relay listens on
+  all interfaces on the PUBLIC port and forwards each connection to Brave's
+  loopback-only CDP port.
+
+  __SOCAT_BIN__, __PORT__ and __INTERNAL_PORT__ are substituted by
+  scripts/macos/install-brave-cdp-service.sh at install time. Do not load
+  this file directly — the install script does it for you.
+
+  Security: the relayed CDP endpoint has NO auth. Firewall the public port
+  to only the machines that need it (your k3s node IPs).
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.takuhai.brave-cdp-relay</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>__SOCAT_BIN__</string>
+    <string>TCP-LISTEN:__PORT__,fork,reuseaddr</string>
+    <string>TCP:127.0.0.1:__INTERNAL_PORT__</string>
+  </array>
+
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+
+  <key>StandardOutPath</key>
+  <string>/tmp/takuhai-brave-cdp-relay.log</string>
+  <key>StandardErrorPath</key>
+  <string>/tmp/takuhai-brave-cdp-relay.log</string>
+</dict>
+</plist>

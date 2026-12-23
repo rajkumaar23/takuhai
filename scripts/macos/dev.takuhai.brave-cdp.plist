@@ -13,7 +13,12 @@
   tab per sync, so a headed browser no longer jumps to the front. This service
   is mainly about keeping Brave reliably running.
 
-  __PROFILE_DIR__ and __PORT__ are substituted by
+  Brave binds its CDP port to 127.0.0.1 only (recent Chromium ignores the
+  remote-debugging-address flag). LAN access comes from the companion relay
+  agent, dev.takuhai.brave-cdp-relay — so this browser listens on the
+  loopback-only INTERNAL port.
+
+  __PROFILE_DIR__ and __CDP_PORT__ are substituted by
   scripts/macos/install-brave-cdp-service.sh at install time. Do not load this
   file directly — the install script does it for you.
 -->
@@ -25,7 +30,7 @@
   <key>ProgramArguments</key>
   <array>
     <string>/Applications/Brave Browser.app/Contents/MacOS/Brave Browser</string>
-    <string>--remote-debugging-port=__PORT__</string>
+    <string>--remote-debugging-port=__CDP_PORT__</string>
     <string>--remote-debugging-address=0.0.0.0</string>
     <string>--user-data-dir=__PROFILE_DIR__</string>
     <string>--no-first-run</string>

@@ -1,39 +1,69 @@
 #!/bin/bash
-# Install the Takuhai CDP browser as a macOS background service (LaunchAgent).
+# Install the Takuhai CDP browser + LAN relay as macOS background services.
 #
-# Runs Brave HEADED (real window + your real profile, so carrier sites keep
-# trusting it) with CDP on port 9224, kept up across reboots/crashes by launchd.
+# Two LaunchAgents are installed:
+#   dev.takuhai.brave-cdp        — runs Brave HEADED (real window + your real
+#                                  profile, so carrier sites keep trusting it)
+#                                  with CDP on an INTERNAL loopback port, kept
+#                                  up across reboots/crashes by launchd.
+#   dev.takuhai.brave-cdp-relay  — a socat relay listening on all interfaces on
+#                                  the PUBLIC port, forwarding to the internal
+#                                  one. Recent Chromium binds
+#                                  --remote-debugging-port to 127.0.0.1 only
+#                                  (--remote-debugging-address is ignored), so
+#                                  this relay is what makes CDP LAN-reachable.
 #
 # The focus-steal during tracking is fixed SERVER-SIDE (Takuhai now reuses one
 # background tab instead of opening a new window-activating tab per sync), so a
-# headed browser no longer jumps to the front. This service is mainly about
-# keeping Brave reliably running — optional if your Brave already stays up.
+# headed browser no longer jumps to the front. These services are mainly about
+# keeping Brave reliably running + reachable — optional if your Brave already
+# stays up AND your Chromium still honours --remote-debugging-address.
 #
 # Usage:
 #   ./install-brave-cdp-service.sh              # install / update
-#   ./install-brave-cdp-service.sh --uninstall  # remove the service
+#   ./install-brave-cdp-service.sh --uninstall  # remove both services
+#
+# Requires: socat (brew install socat)
 #
 # Overrides (env):
-#   PORT         CDP port (default 9224 — matches Takuhai's BRAVE_CDP_URL)
+#   PORT         public CDP port Takuhai dials (default 9224 — matches
+#                Takuhai's BRAVE_CDP_URL)
+#   CDP_PORT     Brave's loopback-only CDP port (default 9225; must != PORT)
 #   PROFILE_DIR browser profile (default: your main Brave profile)
 #   BRAVE_BIN    Brave executable (default /Applications/Brave Browser.app/…)
+#   SOCAT_BIN    socat executable (default: 'command -v socat')
 set -euo pipefail
 
 LABEL="dev.takuhai.brave-cdp"
+RELAY_LABEL="dev.takuhai.brave-cdp-relay"
 PORT="${PORT:-9224}"
+CDP_PORT="${CDP_PORT:-9225}"
 PROFILE_DIR="${PROFILE_DIR:-$HOME/Library/Application Support/BraveSoftware/Brave-Browser}"
 BRAVE_BIN="${BRAVE_BIN:-/Applications/Brave Browser.app/Contents/MacOS/Brave Browser}"
+SOCAT_BIN="${SOCAT_BIN:-$(command -v socat || true)}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PLIST_SRC="$SCRIPT_DIR/$LABEL.plist"
+RELAY_PLIST_SRC="$SCRIPT_DIR/$RELAY_LABEL.plist"
 PLIST_DST="$HOME/Library/LaunchAgents/$LABEL.plist"
+RELAY_PLIST_DST="$HOME/Library/LaunchAgents/$RELAY_LABEL.plist"
 UID_NUM="$(id -u)"
 DOMAIN="gui/$UID_NUM"
 
-uninstall() {
-  echo "==> Unloading $LABEL"
+if [[ "$PORT" == "$CDP_PORT" ]]; then
+  echo "PORT and CDP_PORT must differ (public vs Brave's loopback port)." >&2
+  exit 1
+fi
+
+bootout_all() {
   launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
-  rm -f "$PLIST_DST"
-  echo "==> Service removed. Profile kept at $PROFILE_DIR (delete it manually if you want)."
+  launchctl bootout "$DOMAIN/$RELAY_LABEL" 2>/dev/null || true
+}
+
+uninstall() {
+  echo "==> Unloading $LABEL and $RELAY_LABEL"
+  bootout_all
+  rm -f "$PLIST_DST" "$RELAY_PLIST_DST"
+  echo "==> Services removed. Profile kept at $PROFILE_DIR (delete it manually if you want)."
 }
 
 if [[ "${1:-}" == "--uninstall" ]]; then
@@ -51,39 +81,59 @@ if ! command -v launchctl >/dev/null 2>&1; then
   echo "launchctl not found — this script is for macOS." >&2
   exit 1
 fi
+if [[ -z "$SOCAT_BIN" || ! -x "$SOCAT_BIN" ]]; then
+  echo "socat not found — install it first:  brew install socat" >&2
+  echo "(or set SOCAT_BIN=/path/to/socat)" >&2
+  exit 1
+fi
 if [[ ! -f "$PLIST_SRC" ]]; then
   echo "Missing template: $PLIST_SRC" >&2
   exit 1
 fi
-
-# Refuse to install on top of a browser that already holds the CDP port —
-# otherwise the verify step would false-positive on the old instance.
-if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
-  echo "Port $PORT is already in use by another process:" >&2
-  lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >&2 || true
-  echo >&2
-  echo "Quit the Brave instance that is running with --remote-debugging-port=$PORT" >&2
-  echo "(the one Takuhai uses today), then re-run this script." >&2
+if [[ ! -f "$RELAY_PLIST_SRC" ]]; then
+  echo "Missing template: $RELAY_PLIST_SRC" >&2
   exit 1
 fi
 
+# Take our own old instances down first (re-install), then refuse to proceed if
+# anything ELSE still holds either port — otherwise the verify step would
+# false-positive on a stale browser or a hand-rolled forwarder.
+bootout_all
+sleep 2
+for P in "$PORT" "$CDP_PORT"; do
+  if lsof -nP -iTCP:"$P" -sTCP:LISTEN >/dev/null 2>&1; then
+    echo "Port $P is still in use by another process:" >&2
+    lsof -nP -iTCP:"$P" -sTCP:LISTEN >&2 || true
+    echo >&2
+    echo "Quit whatever holds it (e.g. a Brave you launched yourself with" >&2
+    echo "--remote-debugging-port), then re-run this script." >&2
+    exit 1
+  fi
+done
+
 # --- generate + load --------------------------------------------------------
 mkdir -p "$HOME/Library/LaunchAgents"
-sed -e "s#__PROFILE_DIR__#$PROFILE_DIR#" -e "s#__PORT__#$PORT#" \
+sed -e "s#__PROFILE_DIR__#$PROFILE_DIR#" -e "s#__CDP_PORT__#$CDP_PORT#" \
   "$PLIST_SRC" > "$PLIST_DST"
+sed -e "s#__SOCAT_BIN__#$SOCAT_BIN#" -e "s#__PORT__#$PORT#" -e "s#__INTERNAL_PORT__#$CDP_PORT#" \
+  "$RELAY_PLIST_SRC" > "$RELAY_PLIST_DST"
 
-echo "==> Loading $LABEL (port $PORT, profile $PROFILE_DIR)"
-launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+echo "==> Loading $LABEL (loopback CDP $CDP_PORT, profile $PROFILE_DIR)"
 launchctl bootstrap "$DOMAIN" "$PLIST_DST"
 launchctl enable "$DOMAIN/$LABEL"
 launchctl kickstart -k "$DOMAIN/$LABEL"
 
+echo "==> Loading $RELAY_LABEL ($PORT -> 127.0.0.1:$CDP_PORT via $SOCAT_BIN)"
+launchctl bootstrap "$DOMAIN" "$RELAY_PLIST_DST"
+launchctl enable "$DOMAIN/$RELAY_LABEL"
+launchctl kickstart -k "$DOMAIN/$RELAY_LABEL"
+
 # --- verify ----------------------------------------------------------------
-echo "==> Waiting for the CDP endpoint on 127.0.0.1:$PORT …"
+echo "==> Waiting for the relayed CDP endpoint on 0.0.0.0:$PORT …"
 for _ in $(seq 1 15); do
   sleep 1
   if curl -s --max-time 2 "http://127.0.0.1:$PORT/json/version" >/dev/null 2>&1; then
-    echo "==> CDP is up:"
+    echo "==> CDP is up through the relay:"
     curl -s "http://127.0.0.1:$PORT/json/version" | tr ',' '\n' | grep -i '"browser"' || true
     cat <<EOF
 
@@ -98,16 +148,16 @@ Notes:
     WITHOUT the debug port, Takuhai won't be able to reach it.
   * KeepAlive: quitting Brave makes the service reopen it. To stop for real,
     run this script with --uninstall.
-  * The CDP port binds 0.0.0.0 with NO auth so the k3s node can reach it.
-    Preferably firewall $PORT to only your k3s node's IP.
+  * The relay exposes CDP on ALL interfaces with NO auth. Firewall $PORT to
+    only your k3s node IPs (pf anchor rule — see your ops notes).
   * Want it separate from your personal Brave? PROFILE_DIR=~/.takuhai-brave-profile
     — but a fresh profile lacks the trust carrier sites expect; tracking can
     stall until it ages.
-  * Log: /tmp/takuhai-brave-cdp.log
+  * Logs: /tmp/takuhai-brave-cdp.log, /tmp/takuhai-brave-cdp-relay.log
 EOF
     exit 0
   fi
 done
 
-echo "CDP endpoint did not come up — check /tmp/takuhai-brave-cdp.log" >&2
+echo "CDP endpoint did not come up — check /tmp/takuhai-brave-cdp.log and /tmp/takuhai-brave-cdp-relay.log" >&2
 exit 1

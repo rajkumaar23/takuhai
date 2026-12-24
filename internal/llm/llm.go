@@ -45,7 +45,10 @@ func New(baseURL, model, key string) *Client {
 		baseURL: strings.TrimRight(strings.TrimSpace(baseURL), "/"),
 		model:   model,
 		key:     key,
-		http:    &http.Client{Timeout: 45 * time.Second},
+		// 120s: long HTML-heavy mails on a thinking model routinely blow
+		// past 45s (observed on HTML-heavy mails);
+		// regex fallback for those lost the AI verdict entirely.
+		http:    &http.Client{Timeout: 120 * time.Second},
 	}
 }
 

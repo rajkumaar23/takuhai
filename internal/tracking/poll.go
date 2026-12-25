@@ -4,6 +4,7 @@ package tracking
 import (
 	"context"
 	"log/slog"
+	"sort"
 	"strings"
 	"time"
 
@@ -80,44 +81,45 @@ func PollTracking(d *db.DB, cfg *config.Config, providers map[string]Provider) P
 	return stats
 }
 
-// refineStatus strengthens a provider result with the freshly parsed scan
-// history before it is applied. The status ladder is forward-only, so the
-// most advanced recognized scan wins; when no keyword recognizes anything,
-// the LLM (when configured) classifies the tracking text. Deterministic
-// keywords first — the ladder must stay predictable — with AI filling gaps.
+// refineStatus decides a shipment's current ladder status and ETA. The
+// model is the only authority: it sees the newest-first scans and the page
+// detail and answers the whole question. When the model is unavailable the
+// status does not move — a stale correct status beats a keyword guess.
 func refineStatus(res TrackingResult, llmClient *llm.Client, item db.TrackingCandidate) TrackingResult {
-	best, bestRank := res.Status, db.StatusRank(res.Status)
-	for _, ev := range res.Events {
-		if ev.Stage == "" && ev.Description == "" {
-			continue
-		}
-		if s := MapStatusText(ev.Stage, ev.Description); s != "" {
-			if r := db.StatusRank(s); r > bestRank {
-				best, bestRank = s, r
-			}
-		}
+	res.Status = ""
+	if llmClient == nil || (len(res.Events) == 0 && res.Detail == "") {
+		return res
 	}
-	if best == "" && llmClient != nil && (len(res.Events) > 0 || res.Detail != "") {
-		lctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		defer cancel()
-		scans := make([]string, 0, len(res.Events))
-		for _, ev := range res.Events {
-			parts := make([]string, 0, 3)
-			for _, p := range []string{ev.Stage, ev.Description, ev.Location} {
-				if t := strings.TrimSpace(p); t != "" {
-					parts = append(parts, t)
-				}
-			}
-			if len(parts) > 0 {
-				scans = append(scans, strings.Join(parts, " · ")+" ("+ev.At+")")
-			}
-		}
-		if s := llmClient.ClassifyStatus(lctx, item.Carrier, res.Detail, scans); s != "" {
-			slog.Info("tracking: LLM classified status",
-				"tn", item.TrackingNumber, "status", s)
-			best = s
-		}
+	lctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	status, eta := llmClient.ClassifyTracking(lctx, item.Carrier, res.Detail, scanLines(res.Events))
+	res.Status = status
+	if eta != "" {
+		res.ETA = eta
 	}
-	res.Status = best
 	return res
+}
+
+// scanLines renders events newest-first as "Stage · Description · Location
+// (At)" lines for the model, dropping rows with nothing to say.
+func scanLines(events []db.TrackingEventIn) []string {
+	sorted := make([]db.TrackingEventIn, len(events))
+	copy(sorted, events)
+	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].At > sorted[j].At })
+	var out []string
+	for _, ev := range sorted {
+		parts := make([]string, 0, 3)
+		for _, p := range []string{ev.Stage, ev.Description, ev.Location} {
+			if t := strings.TrimSpace(p); t != "" {
+				parts = append(parts, t)
+			}
+		}
+		if len(parts) > 0 {
+			out = append(out, strings.Join(parts, " · ")+" ("+ev.At+")")
+		}
+		if len(out) >= 12 {
+			break
+		}
+	}
+	return out
 }

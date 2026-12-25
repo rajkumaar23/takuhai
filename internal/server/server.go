@@ -329,8 +329,8 @@ func (s *Server) addEvents(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid JSON")
 		return
 	}
-	if len(data.Events) == 0 {
-		writeErr(w, 400, "events array required")
+	if len(data.Events) == 0 && data.Status == "" && data.Detail == "" {
+		writeErr(w, 400, "events, status or detail required")
 		return
 	}
 	source := data.Source

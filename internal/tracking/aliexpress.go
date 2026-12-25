@@ -3,7 +3,7 @@
 // AliExpress ship mails carry NO tracking number (only the order id), so the
 // shipment pipeline never sees them — the orders module captures the order
 // and this sweep closes the loop: for every active AliExpress order, walk the
-// login-only tracking page (keyed by tradeOrderId) over the owner's browser,
+// login-only tracking page (keyed by tradeOrderId) over the user's browser,
 // read the Cainiao tracking number + status timeline + delivery window + item
 // title, and upsert/apply the shipment. One order = one walk, regardless of
 // how many TBAs the batch holds.
@@ -21,6 +21,7 @@ import (
 	"github.com/rajkumaar23/takuhai/internal/cdp"
 	"github.com/rajkumaar23/takuhai/internal/config"
 	"github.com/rajkumaar23/takuhai/internal/db"
+	"github.com/rajkumaar23/takuhai/internal/llm"
 )
 
 const aliExpressTrackBase = "https://www.aliexpress.com/p/tracking/index.html?_login=yes&tradeOrderId="
@@ -37,10 +38,11 @@ type aliExpressSweeper struct {
 	cfg *config.Config
 	d   *db.DB
 	tab *cdpProvider // persistent tab + CDP session helpers (focus-safe)
+	lm  *llm.Client  // first-opinion status classifier (nil when AI off)
 }
 
 func NewAliExpressSweeper(cfg *config.Config, d *db.DB) *aliExpressSweeper {
-	return &aliExpressSweeper{
+	s := &aliExpressSweeper{
 		cfg: cfg,
 		d:   d,
 		// The tab profile exists only so the shared CDP tab machinery (tab id
@@ -48,6 +50,10 @@ func NewAliExpressSweeper(cfg *config.Config, d *db.DB) *aliExpressSweeper {
 		// is never invoked — the sweeper drives its own order-keyed flow.
 		tab: newCDPProvider(cfg, aliExpressTabProfile(), d),
 	}
+	if cfg.LLMConfigured() {
+		s.lm = llm.New(cfg.LLMBaseURL, cfg.LLMModel, cfg.LLMKey)
+	}
+	return s
 }
 
 func aliExpressTabProfile() carrierProfile {
@@ -94,7 +100,7 @@ func (s *aliExpressSweeper) Sweep(d *db.DB) AliExpressStats {
 			continue
 		}
 		stats.Checked++
-		applyAliExpressParcel(d, o, parcel, &stats)
+		s.applyParcel(o, parcel, &stats)
 		time.Sleep(3 * time.Second)
 	}
 	return stats
@@ -142,7 +148,15 @@ func (s *aliExpressSweeper) fetchOrder(orderID string) (aliExpressParcel, error)
 		time.Sleep(3 * time.Second)
 		ectx, ecancel := context.WithTimeout(ctx, 10*time.Second)
 		txt := fmt.Sprint(mustEval(sess, ectx, `(document.body.innerText || '')`))
+		href := fmt.Sprint(mustEval(sess, ectx, `location.href`))
 		ecancel()
+		// Session expiry surfaces as a redirect to the login page — say so
+		// loudly, it is NOT a parser failure and needs one human sign-in.
+		low := strings.ToLower(href)
+		if strings.Contains(low, "login.html") || strings.Contains(low, "ug-login-page") {
+			return aliExpressParcel{}, fmt.Errorf(
+				"aliexpress: browser session expired — sign in to AliExpress once in the Brave tracker tab (order %s)", orderID)
+		}
 		if parcel, ok = parseAliExpressTracker(txt); ok {
 			return parcel, nil
 		}
@@ -154,21 +168,26 @@ func (s *aliExpressSweeper) fetchOrder(orderID string) (aliExpressParcel, error)
 // applyAliExpressParcel upserts the shipment for one walked parcel and
 // applies the result (forward-only ladder). The tracking page is the trusted
 // source for the number, so no PlausibleTN gate here — unlike the LLM-fed
-// mail path.
-func applyAliExpressParcel(d *db.DB, o db.Order,
+// mail path. Status goes through refineStatus (LLM first, latest scan as
+// hard guard, keywords as fallback) — the same arbiter the carrier pass uses.
+func (s *aliExpressSweeper) applyParcel(o db.Order,
 	parcel aliExpressParcel, stats *AliExpressStats) {
+	d := s.d
 	existing, err := d.ShipmentByTracking("aliexpress", parcel.TrackingNumber)
 	if err != nil {
 		slog.Warn("aliexpress: lookup failed", "tn", parcel.TrackingNumber, "err", err)
 		stats.Errors++
 		return
 	}
-	res := TrackingResult{
+	res := refineStatus(TrackingResult{
 		Status: MapStatusText(parcel.Status, parcel.Detail),
 		Detail: parcel.Detail,
 		ETA:    parcel.ETA,
 		Events: parcel.Events,
-	}
+	}, s.lm, db.TrackingCandidate{
+		Carrier:        "aliexpress",
+		TrackingNumber: parcel.TrackingNumber,
+	})
 	var sid int64
 	var curStatus string
 	if existing != nil {

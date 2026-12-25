@@ -343,7 +343,6 @@ func (p *cdpProvider) fetchOne(tn string) (TrackingResult, error) {
 		}
 	}
 	return TrackingResult{
-		Status: MapStatusText(summary.StatusText, summary.Detail),
 		Detail: summary.Detail,
 		Events: events,
 		ETA:    summary.ETA,

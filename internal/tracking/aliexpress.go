@@ -190,6 +190,11 @@ func (s *aliExpressSweeper) applyParcel(o db.Order,
 			slog.Info("aliexpress: applying parcel to alias row",
 				"tn", parcel.TrackingNumber, "row", existing.ID,
 				"row_tn", existing.TrackingNumber)
+			if existing.OrderRef == nil || *existing.OrderRef == "" {
+				if err := d.SetOrderRef(existing.ID, o.OrderRef); err != nil {
+					slog.Warn("aliexpress: order link failed", "row", existing.ID, "err", err)
+				}
+			}
 		}
 	}
 	res := refineStatus(TrackingResult{

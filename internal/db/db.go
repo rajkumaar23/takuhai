@@ -502,6 +502,22 @@ func truncate(s string, n int) string {
 // ShipmentByAlias resolves a tracking number to a live row whose number is
 // the same label seen through a different carrier's eyes: cross-border
 // parcels carry a concatenated final-mile label (e.g. "420"+ZIP+USPS TN on
+// SetOrderRef links a row to its retailer order once known (e.g. when the
+// origin-page sweep first recognises a parcel that a domestic-feed email
+// had already created). Never overwrites an existing link.
+func (d *DB) SetOrderRef(shipmentID int64, orderRef string) error {
+	if orderRef == "" {
+		return nil
+	}
+	_, err := d.sql.Exec(
+		`UPDATE shipments SET order_ref = ? WHERE id = ? AND (order_ref IS NULL OR order_ref = '')`,
+		orderRef, shipmentID)
+	return err
+}
+
+// ShipmentByAlias resolves a tracking number to a live row whose number is
+// the same label seen through a different carrier's eyes: cross-border
+// parcels carry a concatenated final-mile label (e.g. "420"+ZIP+USPS TN on
 // the AliExpress page) while the domestic feed uses the embedded number.
 // Either containment direction counts; both sides must be substantial (16+
 // chars) so short numbers never collide.

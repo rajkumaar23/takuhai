@@ -1450,8 +1450,10 @@ func (d *DB) SetTrackingTabID(carrier, tabID string) error {
 // (carrier, tracking_number) makes this the dedupe key for provider-side
 // parcel creation (Amazon discovery, the AliExpress sweep).
 func (d *DB) ShipmentByTracking(carrier, trackingNumber string) (*Shipment, error) {
+	// Archived rows must not resurface: an exact match on a retired twin
+	// would let the sweep resurrect and re-update it forever.
 	s, err := d.findShipment(
-		"SELECT * FROM shipments WHERE carrier = ? AND tracking_number = ?",
+		"SELECT * FROM shipments WHERE carrier = ? AND tracking_number = ? AND archived_at IS NULL",
 		carrier, trackingNumber)
 	if err != nil {
 		return nil, err

@@ -746,6 +746,29 @@ func (d *DB) ArchiveDue(hours int) (int, error) {
 	return int(n), nil
 }
 
+// ArchiveSuperseded soft-archives non-archived rows of one order whose
+// tracking number is no longer the live one (carriers re-issue numbers,
+// e.g. Cainiao AP/CNG numbers replaced by a domestic label). Rows checked
+// within the last 48h are left alone so sibling parcels of a multi-parcel
+// order survive while their own page is unvisited.
+func (d *DB) ArchiveSuperseded(orderRef, keepTN string) (int, error) {
+	if orderRef == "" || keepTN == "" {
+		return 0, nil
+	}
+	cutoff := time.Now().UTC().Add(-48 * time.Hour).Format("2006-01-02T15:04:05Z")
+	res, err := d.sql.Exec(`UPDATE shipments
+	   SET status = ?, archived_at = ?, pre_archive_status = status
+	   WHERE order_ref = ? AND tracking_number != ?
+	     AND archived_at IS NULL AND status != ?
+	     AND (last_checked_at IS NULL OR last_checked_at < ?)`,
+		archived, UTCNowISO(), orderRef, keepTN, archived, cutoff)
+	if err != nil {
+		return 0, fmt.Errorf("archive superseded: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
+}
+
 // Restore un-archives a shipment: back to its pre-archive status
 // (default "delivered").
 func (d *DB) Restore(shipmentID int64) (bool, error) {

@@ -499,6 +499,24 @@ func truncate(s string, n int) string {
 	return string(r[:n])
 }
 
+// ShipmentByAlias resolves a tracking number to a live row whose number is
+// the same label seen through a different carrier's eyes: cross-border
+// parcels carry a concatenated final-mile label (e.g. "420"+ZIP+USPS TN on
+// the AliExpress page) while the domestic feed uses the embedded number.
+// Either containment direction counts; both sides must be substantial (16+
+// chars) so short numbers never collide.
+func (d *DB) ShipmentByAlias(trackingNumber string) (*Shipment, error) {
+	if len(trackingNumber) < 16 {
+		return nil, nil
+	}
+	return d.findShipment(`SELECT * FROM shipments
+	   WHERE archived_at IS NULL AND status != ?
+	     AND length(tracking_number) >= 16
+	     AND (? LIKE '%'||tracking_number||'%' OR tracking_number LIKE '%'||?||'%')
+	   ORDER BY length(tracking_number) DESC LIMIT 1`,
+		archived, trackingNumber, trackingNumber)
+}
+
 // RecordEmail upserts a parsed shipping email. Matching: same Message-ID
 // (re-delivered identical email), else same tracking number. Status moves
 // up the ladder only. Returns (shipmentID, created).
@@ -531,6 +549,13 @@ func (d *DB) RecordEmail(f Fact) (int64, bool, error) {
 		existing, err = d.findShipment(`SELECT * FROM shipments WHERE tracking_number = ?`, *tn)
 		if err != nil {
 			return 0, false, err
+		}
+		if existing == nil {
+			// Same parcel, other label (concatenated final-mile barcode).
+			existing, err = d.ShipmentByAlias(*tn)
+			if err != nil {
+				return 0, false, err
+			}
 		}
 	}
 

@@ -502,6 +502,22 @@ func truncate(s string, n int) string {
 // ShipmentByAlias resolves a tracking number to a live row whose number is
 // the same label seen through a different carrier's eyes: cross-border
 // parcels carry a concatenated final-mile label (e.g. "420"+ZIP+USPS TN on
+// SetOrderRef links a row to its retailer order once known (e.g. when the
+// origin-page sweep first recognises a parcel that a domestic-feed email
+// had already created). Never overwrites an existing link.
+func (d *DB) SetOrderRef(shipmentID int64, orderRef string) error {
+	if orderRef == "" {
+		return nil
+	}
+	_, err := d.sql.Exec(
+		`UPDATE shipments SET order_ref = ? WHERE id = ? AND (order_ref IS NULL OR order_ref = '')`,
+		orderRef, shipmentID)
+	return err
+}
+
+// ShipmentByAlias resolves a tracking number to a live row whose number is
+// the same label seen through a different carrier's eyes: cross-border
+// parcels carry a concatenated final-mile label (e.g. "420"+ZIP+USPS TN on
 // the AliExpress page) while the domestic feed uses the embedded number.
 // Either containment direction counts; both sides must be substantial (16+
 // chars) so short numbers never collide.
@@ -1450,8 +1466,10 @@ func (d *DB) SetTrackingTabID(carrier, tabID string) error {
 // (carrier, tracking_number) makes this the dedupe key for provider-side
 // parcel creation (Amazon discovery, the AliExpress sweep).
 func (d *DB) ShipmentByTracking(carrier, trackingNumber string) (*Shipment, error) {
+	// Archived rows must not resurface: an exact match on a retired twin
+	// would let the sweep resurrect and re-update it forever.
 	s, err := d.findShipment(
-		"SELECT * FROM shipments WHERE carrier = ? AND tracking_number = ?",
+		"SELECT * FROM shipments WHERE carrier = ? AND tracking_number = ? AND archived_at IS NULL",
 		carrier, trackingNumber)
 	if err != nil {
 		return nil, err

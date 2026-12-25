@@ -1016,6 +1016,14 @@ func (d *DB) InjectEvents(shipmentID int64, events []TrackingEventIn,
 			if _, err := d.sql.Exec("UPDATE shipments SET delivered_at = ? WHERE id = ? AND delivered_at IS NULL", UTCNowISO(), shipmentID); err != nil {
 				return recorded, true, fmt.Errorf("delivered stamp: %w", err)
 			}
+		} else {
+			// Manual repair may demote a wrongly-delivered row; a stale
+			// delivered_at would archive it early and mis-stamp the real
+			// delivery (ApplyTracking COALESCEs the existing value).
+			if _, err := d.sql.Exec(
+				"UPDATE shipments SET delivered_at = NULL WHERE id = ?", shipmentID); err != nil {
+				return recorded, true, fmt.Errorf("clear delivered stamp: %w", err)
+			}
 		}
 	}
 	return recorded, true, nil

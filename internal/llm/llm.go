@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -34,9 +35,16 @@ type EmailAnalysis struct {
 // Client talks to an OpenAI-compatible /chat/completions endpoint.
 type Client struct {
 	baseURL string
+	mu      sync.Mutex
 	model   string
 	key     string
 	http    *http.Client
+}
+
+func (c *Client) getModel() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.model
 }
 
 // New builds a Client. baseURL looks like "http://host:8000/v1".
@@ -46,8 +54,7 @@ func New(baseURL, model, key string) *Client {
 		model:   model,
 		key:     key,
 		// 120s: long HTML-heavy mails on a thinking model routinely blow
-		// past 45s (observed on HTML-heavy mails);
-		// regex fallback for those lost the AI verdict entirely.
+		// past 45s; regex fallback for those lost the AI verdict entirely.
 		http:    &http.Client{Timeout: 120 * time.Second},
 	}
 }
@@ -150,9 +157,29 @@ func parseAnalysis(content string) *EmailAnalysis {
 }
 
 // chat sends one system+user turn to the model and returns its reply text.
+// On a 404 the endpoint's model identity changed since boot — re-resolve
+// the single exposed model from /models once and retry.
 func (c *Client) chat(ctx context.Context, system, user string) (string, bool) {
+	content, ok, modelGone := c.chatOnce(ctx, system, user)
+	if !ok && modelGone {
+		if fresh, err := resolveSingleModel(c.baseURL, c.key); err == nil {
+			c.mu.Lock()
+			changed := fresh != c.model
+			c.model = fresh
+			c.mu.Unlock()
+			if changed {
+				slog.Info("llm: model id refreshed from /models after 404", "model", fresh)
+				c2, ok2, _ := c.chatOnce(ctx, system, user)
+				return c2, ok2
+			}
+		}
+	}
+	return content, ok
+}
+
+func (c *Client) chatOnce(ctx context.Context, system, user string) (string, bool, bool) {
 	reqBody, _ := json.Marshal(map[string]any{
-		"model": c.model,
+		"model": c.getModel(),
 		"messages": []map[string]string{
 			{"role": "system", "content": system},
 			{"role": "user", "content": user},
@@ -162,7 +189,7 @@ func (c *Client) chat(ctx context.Context, system, user string) (string, bool) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		c.baseURL+"/chat/completions", bytes.NewReader(reqBody))
 	if err != nil {
-		return "", false
+		return "", false, false
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if c.key != "" {
@@ -171,12 +198,12 @@ func (c *Client) chat(ctx context.Context, system, user string) (string, bool) {
 	resp, err := c.http.Do(req)
 	if err != nil {
 		slog.Warn("llm: request failed", "err", err)
-		return "", false
+		return "", false, false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		slog.Warn("llm: non-200 response", "status", resp.StatusCode)
-		return "", false
+		return "", false, resp.StatusCode == http.StatusNotFound
 	}
 	var chatResp struct {
 		Choices []struct {
@@ -186,35 +213,33 @@ func (c *Client) chat(ctx context.Context, system, user string) (string, bool) {
 		} `json:"choices"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&chatResp); err != nil || len(chatResp.Choices) == 0 {
-		return "", false
+		return "", false, false
 	}
-	return chatResp.Choices[0].Message.Content, true
+	return chatResp.Choices[0].Message.Content, true, false
 }
 
-// statusLadder is the set of valid ClassifyStatus answers.
+// statusLadder is the set of valid ClassifyTracking status answers.
 var statusLadder = map[string]bool{
 	"shipped": true, "in_transit": true, "out_for_delivery": true, "delivered": true,
 }
 
-const statusSystemPrompt = `You classify the current status of a package delivery from its tracking information. Reply with ONLY one of these exact words — no punctuation, no commentary:
+const trackingSystemPrompt = `You are the status classifier for a self-hosted delivery tracker. From one package's tracking information, reply with ONLY a single JSON object — no markdown, no commentary:
 
-shipped
-in_transit
-out_for_delivery
-delivered
+{"status": "...", "eta": "..."}
 
-Definitions:
-- shipped: the label was created or the carrier is waiting to receive the package; it has not started moving.
-- in_transit: the package is moving through the carrier network — facility scans, departed, arrived, en route, "we have your package".
-- out_for_delivery: the package is on the delivery vehicle for today's delivery.
-- delivered: the package was delivered.
+- status: one of shipped | in_transit | out_for_delivery | delivered, or "" when genuinely undeterminable.
+  shipped: label created, or the carrier is waiting to receive the package; it has not started moving.
+  in_transit: moving through the carrier network — accepted, departed, arrived, en route, facility scans.
+  out_for_delivery: on the delivery vehicle for today's delivery.
+  delivered: ONLY when the latest scan or an explicit status line states the package was delivered. Promised or future-tense delivery ("expected to be delivered", "on track to be delivered", "will be delivered") is NOT delivered.
+- eta: the expected delivery date as YYYY-MM-DD when the information states one; "" otherwise.
 
 Judge by the LATEST scan; older scans describe the journey, not the current state.`
 
-// ClassifyStatus asks the model for the shipment's current ladder status
-// from its tracking detail and recent scans. Returns "" on any failure or
-// an answer outside the ladder.
-func (c *Client) ClassifyStatus(ctx context.Context, carrier, detail string, events []string) string {
+// ClassifyTracking asks the model for the shipment's current ladder status
+// and expected delivery date from its page detail and recent scans.
+// Returns ("", "") on any failure or an answer outside the ladder.
+func (c *Client) ClassifyTracking(ctx context.Context, carrier, detail string, events []string) (string, string) {
 	var b strings.Builder
 	b.WriteString("Carrier: " + carrier + "\n")
 	if detail != "" {
@@ -229,19 +254,31 @@ func (c *Client) ClassifyStatus(ctx context.Context, carrier, detail string, eve
 			b.WriteString("- " + e + "\n")
 		}
 	}
-	reply, ok := c.chat(ctx, statusSystemPrompt, b.String())
+	reply, ok := c.chat(ctx, trackingSystemPrompt, b.String())
 	if !ok {
-		return ""
+		return "", ""
 	}
-	fields := strings.Fields(reply)
-	if len(fields) == 0 {
-		return ""
+	start := strings.Index(reply, "{")
+	end := strings.LastIndex(reply, "}")
+	if start < 0 || end <= start {
+		return "", ""
 	}
-	word := strings.Trim(strings.ToLower(fields[0]), ".,:;")
-	if statusLadder[word] {
-		return word
+	var r struct {
+		Status string `json:"status"`
+		ETA    string `json:"eta"`
 	}
-	return ""
+	if err := json.Unmarshal([]byte(reply[start:end+1]), &r); err != nil {
+		return "", ""
+	}
+	status := strings.ToLower(strings.TrimSpace(r.Status))
+	if !statusLadder[status] {
+		status = ""
+	}
+	eta := strings.TrimSpace(r.ETA)
+	if len(eta) != 10 || eta[4] != '-' || eta[7] != '-' {
+		eta = ""
+	}
+	return status, eta
 }
 
 // ResolveIfNeeded is the startup gate for a partially-configured LLM. The

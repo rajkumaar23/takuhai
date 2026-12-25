@@ -29,6 +29,7 @@ import (
 	"github.com/rajkumaar23/takuhai/internal/cdp"
 	"github.com/rajkumaar23/takuhai/internal/config"
 	"github.com/rajkumaar23/takuhai/internal/db"
+	"github.com/rajkumaar23/takuhai/internal/llm"
 )
 
 type amazonProvider struct {
@@ -36,15 +37,20 @@ type amazonProvider struct {
 	cdpURL string
 	d      *db.DB
 	tab    *cdpProvider // persistent tab + CDP session helpers (focus-safe)
+	lm     *llm.Client  // first-opinion status classifier (nil when AI off)
 }
 
 func newAmazonProvider(cfg *config.Config, d *db.DB) *amazonProvider {
-	return &amazonProvider{
+	p := &amazonProvider{
 		cfg:    cfg,
 		cdpURL: strings.TrimRight(cfg.BraveCDPURL, "/"),
 		d:      d,
 		tab:    newCDPProvider(cfg, amazonTabProfile(), d),
 	}
+	if cfg.LLMConfigured() {
+		p.lm = llm.New(cfg.LLMBaseURL, cfg.LLMModel, cfg.LLMKey)
+	}
+	return p
 }
 
 // amazonTabProfile exists only so the shared CDP tab machinery (persistent tab
@@ -267,7 +273,10 @@ func (p *amazonProvider) discover(orderID string, walk parcelWalk) {
 			slog.Warn("amazon: implausible discovered tracking number skipped", "tn", tba)
 			continue
 		}
-		res := walk.byTBA[tba]
+		res := refineStatus(walk.byTBA[tba], p.lm, db.TrackingCandidate{
+			Carrier:        "amazon",
+			TrackingNumber: tba,
+		})
 		sid, msg, err := p.d.AddShipmentDiscovered("amazon", tba, orderID, res.ETA)
 		if err != nil {
 			slog.Warn("amazon: discovered parcel insert failed", "tn", tba, "err", err)

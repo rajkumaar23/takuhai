@@ -45,7 +45,10 @@ type TrackingResult = db.TrackResult
 
 // --- status keyword mapping ------------------------------------------------
 
-var negRe = regexp.MustCompile(`(?i)(?:not|n't|hasn't|haven't|wasn't|weren't|never|unsuccessful)\s*$`)
+// Negative and future-tense contexts ("not delivered", "will be
+// delivered") do not count as a completed delivery; each alternative must
+// fit the 12-rune window before the match.
+var negRe = regexp.MustCompile(`(?i)(?:not|n't|hasn't|haven't|wasn't|weren't|never|unsuccessful|to be|will be|would be|should be|could be|might be|may be|expected|expecting|scheduled|due|ready|likely|pending)\s*$`)
 
 var deliveredRe = regexp.MustCompile(`delivered|delivery (?:complete|completed|confirmed)`)
 

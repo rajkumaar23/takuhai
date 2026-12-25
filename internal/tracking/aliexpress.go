@@ -226,6 +226,14 @@ func (s *aliExpressSweeper) applyParcel(o db.Order,
 	if changed {
 		stats.Updated++
 	}
+	// A re-issued tracking number leaves the order's older rows unreachable
+	// by any sweep; retire them here so the board never shows stale aliases.
+	if n, err := d.ArchiveSuperseded(o.OrderRef, parcel.TrackingNumber); err != nil {
+		slog.Warn("aliexpress: supersede sweep failed", "order", o.OrderRef, "err", err)
+	} else if n > 0 {
+		slog.Info("aliexpress: archived superseded rows", "order", o.OrderRef,
+			"kept", parcel.TrackingNumber, "archived", n)
+	}
 }
 
 // --- page parser -----------------------------------------------------------

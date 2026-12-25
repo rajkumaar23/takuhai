@@ -179,6 +179,19 @@ func (s *aliExpressSweeper) applyParcel(o db.Order,
 		stats.Errors++
 		return
 	}
+	if existing == nil {
+		// The embedded domestic label may already own the card (fed by
+		// USPS mails/site); keep one card per parcel, two feeds into it.
+		existing, err = d.ShipmentByAlias(parcel.TrackingNumber)
+		if err != nil {
+			slog.Warn("aliexpress: alias lookup failed", "tn", parcel.TrackingNumber, "err", err)
+		}
+		if existing != nil {
+			slog.Info("aliexpress: applying parcel to alias row",
+				"tn", parcel.TrackingNumber, "row", existing.ID,
+				"row_tn", existing.TrackingNumber)
+		}
+	}
 	res := refineStatus(TrackingResult{
 		Status: MapStatusText(parcel.Status, parcel.Detail),
 		Detail: parcel.Detail,

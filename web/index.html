@@ -435,6 +435,46 @@
   [data-theme="light"] .tl-src{color:rgba(60,60,67,.75);background:rgba(120,120,128,.10);border-color:rgba(120,120,128,.22)}
   [data-theme="light"] .sheet-orderref{color:rgba(60,60,67,.62)}
   [data-theme="light"] .sheet-tn{color:rgba(60,60,67,.72)}
+
+  /* ---------- Profile switcher ---------- */
+  .profile-pill{
+    position:relative;flex:none;display:inline-flex;align-items:center;gap:7px;height:31px;
+    padding:0 11px;border-radius:999px;border:0.5px solid var(--hairline);
+    background:var(--glass-fill-hi);color:var(--label);font-size:13px;font-weight:600;
+    letter-spacing:-.01em;cursor:pointer;box-shadow:inset 0 0.5px 0 var(--rim);max-width:34vw;
+  }
+  .profile-pill:active{transform:scale(.95);opacity:.8}
+  .profile-pill .who{width:16px;height:16px;border-radius:50%;background:var(--blue);color:#fff;
+    display:grid;place-items:center;font-size:9.5px;font-weight:700;flex:none;
+    text-transform:uppercase}
+  .profile-pill .pname{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .profile-pill .chev-s{width:9px;height:5.5px;flex:none;opacity:.55}
+  .profile-menu{position:absolute;top:calc(100% + 10px);left:0;z-index:30;min-width:230px;
+    max-width:min(320px,86vw);padding:6px;display:none;flex-direction:column;gap:2px}
+  .profile-menu.open{display:flex}
+  .pm-item{display:flex;align-items:center;gap:9px;padding:10px 10px;border-radius:13px;
+    cursor:pointer;text-align:left;font-size:14.5px;font-weight:500;letter-spacing:-.01em;
+    color:var(--label)}
+  .pm-item:hover{background:var(--glass-fill-hi)}
+  .pm-check{width:14px;flex:none;font-size:12px;color:var(--blue);font-weight:700}
+  .pm-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+  .pm-count{margin-left:auto;font-size:11px;font-weight:600;color:var(--secondary);
+    font-variant-numeric:tabular-nums;padding:2px 7px;border-radius:999px;background:var(--glass-fill)}
+  .pm-act{flex:none;width:24px;height:24px;border-radius:50%;border:0.5px solid var(--hairline);
+    background:var(--glass-fill);color:var(--secondary);display:grid;place-items:center;
+    cursor:pointer;font-size:11px;line-height:1;padding:0}
+  .pm-act:active{transform:scale(.9)}
+  .pm-act.danger{color:var(--red)}
+  .pm-act svg{width:11px;height:11px}
+  .pm-sep{height:0.5px;background:var(--separator);margin:5px 8px}
+  .pm-new{display:flex;align-items:center;gap:7px;padding:7px 8px 8px 37px}
+  .pm-new input{flex:1;min-width:0;font:inherit;font-size:13.5px;color:var(--label);height:34px;
+    padding:0 11px;border-radius:10px;border:0.5px solid var(--hairline);background:var(--glass-fill);
+    outline:none}
+  .pm-new input:focus{border-color:var(--blue);box-shadow:0 0 0 3px var(--focus)}
+  .pm-new input::placeholder{color:var(--placeholder)}
+  .pm-edit{flex:1;font:inherit;font-size:14px;color:var(--label);background:var(--glass-fill);
+    border:0.5px solid var(--blue);border-radius:8px;padding:4px 8px;outline:none;min-width:0}
 </style>
 </head>
 <body>
@@ -442,6 +482,12 @@
 <header>
   <img class="logo" src="/assets/logo.png" alt="" width="26" height="26">
   <h1>Takuhai<span class="jp">宅配</span></h1>
+  <div class="profile-pill" id="profilebtn" hidden role="button" tabindex="0" aria-label="Switch profile">
+    <span class="who" id="profile-initial">A</span>
+    <span class="pname" id="profile-name">All</span>
+    <svg class="chev-s" viewBox="0 0 9 5.5" fill="none"><path d="M1 1l3.5 3.5L8 1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+    <div class="profile-menu glass" id="profilemenu" role="menu"></div>
+  </div>
   <div id="sync">loading…</div>
   <button class="icon-btn" id="themebtn" title="Theme" aria-label="Cycle theme"></button>
   <button class="icon-btn" id="pollnow" title="Poll now" aria-label="Poll now">
@@ -471,6 +517,10 @@
       <div class="fgroup">
         <label class="flabel" for="f-item">What is it?</label>
         <input id="f-item" placeholder="Optional">
+      </div>
+      <div class="fgroup" id="f-profile-group" hidden>
+        <label class="flabel" for="f-profile">Who is it for?</label>
+        <select id="f-profile" aria-label="Who is it for?"></select>
       </div>
     </div>
     <button type="submit" class="btn primary wide">
@@ -739,6 +789,13 @@ function card(s, idx, providers){
   const archive = s.status!=="archived"
     ? `<button class="btn sm" data-act="archive" data-id="${s.id}">Archive</button>` : "";
   const del = `<button class="btn sm danger" data-act="delete" data-id="${s.id}">Delete</button>`;
+  // Hand-off control: with a second board partition, every card can move
+  // to the next profile. Labelled with the target name so it's unambiguous.
+  let move = "";
+  if(PROFILES.length >= 2 && s.status !== "archived"){
+    const nxt = nextProfile(s.profile_id);
+    if(nxt) move = `<button class="btn sm" data-act="move" data-id="${s.id}" data-profile="${nxt.id}">→ ${escapeHtml(nxt.name)}</button>`;
+  }
   el.innerHTML = `
     <div class="row1">
       <span class="carrier"><span class="chip ${CHIPBG[s.carrier]||"c-generic"}"><img src="${LOGOS[s.carrier]||"/assets/icons/package.svg"}" alt=""></span>${escapeHtml(s.carrier_label||s.carrier)}</span>
@@ -753,13 +810,15 @@ function card(s, idx, providers){
     </div>
     ${updated}
     ${stepper(s, advanced)}
-    <div class="actions">${track}${restore}${archive}${del}</div>`;
+    <div class="actions">${track}${restore}${move}${archive}${del}</div>`;
   return el;
 }
 
 async function load(){
   try{
-    const r = await fetch("/api/shipments"); const data = await r.json();
+    const url = curProfile === "all" ? "/api/shipments"
+      : "/api/shipments?profile=" + encodeURIComponent(curProfile);
+    const r = await fetch(url); const data = await r.json();
     render(data);
   }catch(e){ $("#app").innerHTML = `<p class="empty">Can't reach the API</p>`; }
 }
@@ -837,6 +896,14 @@ document.addEventListener("click", async (ev)=>{
   const btn = ev.target.closest("button[data-act]");
   if(btn){
     const {act, id} = btn.dataset;
+    if(act==="move"){
+      const r = await fetch(`/api/shipments/${id}/move`, {method:"POST",
+        headers:{"Content-Type":"application/json"},
+        body: JSON.stringify({profile_id: Number(btn.dataset.profile)})});
+      if(r.ok){ toast("Moved"); load(); loadProfiles(); }
+      else toast("Move failed");
+      return;
+    }
     if(act==="delete" && btn.dataset.confirm!=="1"){
       btn.dataset.confirm="1"; btn.textContent="Confirm?";
       setTimeout(()=>{ if(btn.isConnected){ btn.dataset.confirm=""; btn.textContent="Delete"; } },3000);
@@ -877,6 +944,7 @@ $("#addform").addEventListener("submit", async (ev)=>{
     tracking_number: tn,
     item_summary: $("#f-item").value.trim() || null,
   };
+  if(PROFILES.length >= 2) payload.profile_id = Number($("#f-profile").value) || 0;
   const r = await fetch("/api/shipments", {method:"POST",
     headers:{"Content-Type":"application/json"}, body:JSON.stringify(payload)});
   const d = await r.json().catch(()=>({}));
@@ -968,6 +1036,145 @@ $("#f-tn").addEventListener("input",(e)=>{
   else if(/^\d{12}$/.test(t)||/^\d{15}$/.test(t)) c="fedex";
   if(c!=="unknown") $("#f-carrier").value=c;
 });
+
+// --- profile switcher ------------------------------------------------------
+// Profiles partition the board for multiple household members. No auth:
+// each browser remembers its own choice in localStorage.
+const PROFILE_KEY="takuhai-profile";
+let PROFILES=[];
+let curProfile=(()=>{ try{ return localStorage.getItem(PROFILE_KEY)||"all"; }catch(e){ return "all"; } })();
+function profileById(id){ return PROFILES.find(p=>String(p.id)===String(id))||null; }
+function nextProfile(id){
+  if(!PROFILES.length) return null;
+  const idx=PROFILES.findIndex(p=>p.id===id);
+  return PROFILES[(idx+1)%PROFILES.length]||PROFILES[0];
+}
+function persistProfile(){ try{ localStorage.setItem(PROFILE_KEY,String(curProfile)); }catch(e){} }
+function updatePill(){
+  const pill=$("#profilebtn");
+  if(!pill) return;
+  pill.hidden = PROFILES.length===0;
+  let p = curProfile==="all" ? null : profileById(curProfile);
+  if(curProfile!=="all" && !p){ curProfile="all"; persistProfile(); }
+  $("#profile-name").textContent = p ? p.name : "All";
+  $("#profile-initial").textContent = p ? p.name.slice(0,1).toUpperCase() : "A";
+}
+function renderProfileMenu(){
+  const m=$("#profilemenu");
+  const row=(pid,label,count,sel,editable)=>`
+    <div class="pm-item" data-pid="${pid}" role="menuitem">
+      <span class="pm-check">${sel?"✓":""}</span>
+      <span class="pm-name">${escapeHtml(label)}</span>
+      ${count!==null?`<span class="pm-count">${count}</span>`:""}
+      ${editable?`<button class="pm-act" data-pact="rename" data-pid="${pid}" title="Rename" aria-label="Rename"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg></button><button class="pm-act danger" data-pact="del" data-pid="${pid}" title="Delete" aria-label="Delete"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg></button>`:""}
+    </div>`;
+  m.innerHTML =
+    row("all","All",null,curProfile==="all",false)+
+    PROFILES.map(p=>row(p.id,p.name,p.active,String(curProfile)===String(p.id),true)).join("")+
+    `<div class="pm-sep"></div>
+     <div class="pm-new"><input id="pm-newname" placeholder="New profile…" maxlength="40" autocomplete="off">
+     <button class="pm-act" id="pm-add" title="Add profile" aria-label="Add profile"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg></button></div>`;
+}
+function selectProfile(pid){
+  curProfile=pid; persistProfile();
+  $("#profilemenu").classList.remove("open");
+  updatePill(); load(); loadProfiles();
+}
+function startProfileRename(pid){
+  const item=document.querySelector(`#profilemenu .pm-item[data-pid="${pid}"]`);
+  if(!item) return;
+  const nameEl=item.querySelector(".pm-name");
+  const p=profileById(pid);
+  nameEl.innerHTML=`<input class="pm-edit" value="${escapeHtml(p?p.name:"")}" maxlength="40">`;
+  const input=nameEl.querySelector("input");
+  input.focus(); input.select();
+  let settled=false;
+  const finish=async(save)=>{
+    if(settled) return; settled=true;
+    if(save){
+      const val=input.value.trim();
+      if(val && p && val!==p.name){
+        const r=await fetch(`/api/profiles/${pid}/rename`,{method:"POST",
+          headers:{"Content-Type":"application/json"},body:JSON.stringify({name:val})});
+        if(!r.ok){ const d=await r.json().catch(()=>({})); toast(d.error||"Rename failed"); }
+      }
+    }
+    loadProfiles();
+  };
+  input.addEventListener("keydown",e=>{
+    if(e.key==="Enter"){ e.preventDefault(); finish(true); }
+    else if(e.key==="Escape"){ e.preventDefault(); finish(false); }
+  });
+  input.addEventListener("blur",()=>finish(true));
+  input.addEventListener("click",e=>e.stopPropagation());
+}
+async function addProfileFromMenu(){
+  const input=$("#pm-newname");
+  const val=(input?input.value:"").trim();
+  if(!val){ if(input) input.focus(); return; }
+  const r=await fetch("/api/profiles",{method:"POST",
+    headers:{"Content-Type":"application/json"},body:JSON.stringify({name:val})});
+  const d=await r.json().catch(()=>({}));
+  if(!r.ok){ toast(d.error||"Could not create"); return; }
+  toast("Profile created");
+  curProfile=String(d.profile_id); persistProfile(); // start on the new board
+  loadProfiles(); load();
+  $("#profilemenu").classList.add("open");
+}
+$("#profilebtn").addEventListener("click",(ev)=>{
+  if(ev.target.closest("#profilemenu")) return; // menu handles its own clicks
+  $("#profilemenu").classList.toggle("open");
+});
+document.addEventListener("click",(ev)=>{
+  if(!ev.target.closest("#profilebtn")) $("#profilemenu").classList.remove("open");
+});
+$("#profilemenu").addEventListener("click", async (ev)=>{
+  if(ev.target.closest("#pm-add")){ addProfileFromMenu(); return; }
+  const actBtn=ev.target.closest(".pm-act[data-pact]");
+  if(actBtn){
+    const pid=Number(actBtn.dataset.pid);
+    if(actBtn.dataset.pact==="rename"){ startProfileRename(pid); }
+    else{
+      if(actBtn.dataset.confirm!=="1"){
+        actBtn.dataset.confirm="1";
+        actBtn.innerHTML='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="M4 12.5l5 5L20 6.5"/></svg>';
+        setTimeout(()=>{ if(actBtn.isConnected){ actBtn.removeAttribute("data-confirm");
+          actBtn.innerHTML='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>'; } },3000);
+        return;
+      }
+      const r=await fetch(`/api/profiles/${pid}/delete`,{method:"POST"});
+      const d=await r.json().catch(()=>({}));
+      if(!r.ok){ toast(d.error||"Could not delete"); return; }
+      toast("Profile deleted");
+      if(String(curProfile)===String(pid)){ curProfile="all"; persistProfile(); }
+      loadProfiles(); load();
+    }
+    return;
+  }
+  const item=ev.target.closest(".pm-item");
+  if(item && !ev.target.closest("input")){
+    selectProfile(item.dataset.pid==="all"?"all":item.dataset.pid);
+  }
+});
+$("#profilemenu").addEventListener("keydown",(e)=>{
+  if(e.target.id==="pm-newname" && e.key==="Enter"){ e.preventDefault(); addProfileFromMenu(); }
+});
+async function loadProfiles(){
+  try{
+    const r=await fetch("/api/profiles"); const d=await r.json();
+    PROFILES=d.profiles||[];
+  }catch(e){ /* API down; keep the last list */ }
+  updatePill();
+  renderProfileMenu();
+  const grp=$("#f-profile-group"), sel=$("#f-profile");
+  if(PROFILES.length>=2){
+    grp.hidden=false;
+    sel.innerHTML=PROFILES.map(p=>`<option value="${p.id}">${escapeHtml(p.name)}</option>`).join("");
+    const want=curProfile!=="all"?String(curProfile):String(PROFILES[0].id);
+    if([...sel.options].some(o=>o.value===want)) sel.value=want;
+  }else grp.hidden=true;
+}
+
 applyTheme();
 $("#themebtn").addEventListener("click",()=>{
   const order=["system","light","dark"];
@@ -975,6 +1182,7 @@ $("#themebtn").addEventListener("click",()=>{
   applyTheme();
 });
 loadCarriers();
+loadProfiles();
 load(); setInterval(load, 60000);
 </script>
 </body>

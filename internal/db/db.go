@@ -83,6 +83,17 @@ type Shipment struct {
 	LastCheckedAt    *string `json:"last_checked_at"`
 	TrackingDetail   *string `json:"tracking_detail"`
 	OrderID          *int64  `json:"order_id,omitempty"`
+	ProfileID        int64   `json:"profile_id"`
+}
+
+// Profile is a named board partition (multi-member households). Rows
+// belong to exactly one profile; a profile is a display name only —
+// there is no authentication.
+type Profile struct {
+	ID        int64  `json:"id"`
+	Name      string `json:"name"`
+	CreatedAt string `json:"created_at"`
+	Active    int    `json:"active"` // non-archived shipments
 }
 
 // TrackingEvent is one scan-history row.
@@ -244,6 +255,11 @@ CREATE TABLE IF NOT EXISTS scanned_messages (
     message_id TEXT PRIMARY KEY,
     first_seen_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS profiles (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    created_at TEXT NOT NULL
+);
 `
 
 func (d *DB) init() error {
@@ -270,8 +286,16 @@ func (d *DB) init() error {
 	}
 	// Idempotent migrations for columns added after the first release.
 	// order_id links a shipment to its retailer order (see internal/orders).
+	// profile_id partitions the board per household member (profiles
+	// table); 1 is the seeded default every legacy row belongs to. SQLite
+	// forbids REFERENCES with a NOT NULL default in ADD COLUMN, so the
+	// link is enforced in the app layer (profile CRUD validates ids).
+	_, _ = d.sql.Exec(`INSERT INTO profiles (id, name, created_at)
+	    SELECT 1, 'Default', ? WHERE NOT EXISTS (SELECT 1 FROM profiles)`,
+		UTCNowISO())
 	for _, col := range []string{"last_checked_at TEXT", "tracking_detail TEXT",
-		"order_id INTEGER REFERENCES orders(id)"} {
+		"order_id INTEGER REFERENCES orders(id)",
+		"profile_id INTEGER NOT NULL DEFAULT 1"} {
 		_, _ = d.sql.Exec("ALTER TABLE shipments ADD COLUMN " + col) // ignore if present
 	}
 	_, _ = d.sql.Exec("CREATE INDEX IF NOT EXISTS idx_shipments_order ON shipments(order_id)")
@@ -702,7 +726,7 @@ func (d *DB) findShipment(query string, args ...any) (*Shipment, error) {
 		&s.OrderRef, &s.ItemSummary, &s.ETA, &s.ShippedAt, &s.DeliveredAt,
 		&s.ArchivedAt, &s.PreArchiveStatus, &s.FirstSeenAt, &s.LastEmailAt,
 		&s.LastMessageID, &s.EmailCount, &s.Manual, &s.LastCheckedAt, &s.TrackingDetail,
-		&s.OrderID)
+		&s.OrderID, &s.ProfileID)
 	if err != nil {
 		return nil, fmt.Errorf("scan shipment: %w", err)
 	}
@@ -722,23 +746,25 @@ func (d *DB) DeleteShipment(shipmentID int64) (bool, error) {
 // AddShipmentManual adds a tracking number by hand. Returns (id, nil) or
 // (0, errorMessage). Duplicate guard: the same tracking number is rejected
 // regardless of carrier (the email pipeline upgrades the label later).
+// profile 0 assigns the seeded default profile.
 func (d *DB) AddShipmentManual(carrier, trackingNumber string,
-	orderRef, itemSummary, eta string) (int64, string, error) {
+	orderRef, itemSummary, eta string, profile int64) (int64, string, error) {
 	return d.addShipmentRow(carrier, trackingNumber, orderRef, itemSummary, eta,
-		"manual", "added manually")
+		"manual", "added manually", profile)
 }
 
 // AddShipmentDiscovered adds a parcel that a carrier's own tracker revealed.
 // Amazon splits orders across shipments and the ship mails often carry no
 // extractable tracking number, so the order's tracker pages (walked over CDP)
 // are the reliable discovery source. Same duplicate guard as AddShipmentManual.
+// Discovered parcels join the default profile.
 func (d *DB) AddShipmentDiscovered(carrier, trackingNumber, orderRef, eta string) (int64, string, error) {
 	return d.addShipmentRow(carrier, trackingNumber, orderRef, "", eta,
-		"discovered", "auto-discovered from the carrier's parcel tracker")
+		"discovered", "auto-discovered from the carrier's parcel tracker", 0)
 }
 
 func (d *DB) addShipmentRow(carrier, trackingNumber, orderRef, itemSummary,
-	eta, eventKind, eventDetail string) (int64, string, error) {
+	eta, eventKind, eventDetail string, profile int64) (int64, string, error) {
 	tn := wsRe.ReplaceAllString(strings.TrimSpace(trackingNumber), "")
 	if tn == "" {
 		return 0, "Tracking number is required.", nil
@@ -767,13 +793,22 @@ func (d *DB) addShipmentRow(carrier, trackingNumber, orderRef, itemSummary,
 	if err != sql.ErrNoRows {
 		return 0, "", fmt.Errorf("dup check: %w", err)
 	}
+	if profile == 0 {
+		profile = d.defaultProfileID()
+	} else {
+		var one int
+		if err := d.sql.QueryRow("SELECT 1 FROM profiles WHERE id = ?", profile).
+			Scan(&one); err != nil {
+			return 0, "Unknown profile.", nil
+		}
+	}
 	now := UTCNowISO()
 	res, err := d.sql.Exec(`INSERT INTO shipments
 	   (carrier, carrier_label, tracking_number, status, order_ref,
-	    item_summary, eta, shipped_at, first_seen_at)
-	   VALUES (?,?,?,?,?,?,?,?,?)`,
+	    item_summary, eta, shipped_at, first_seen_at, profile_id)
+	   VALUES (?,?,?,?,?,?,?,?,?,?)`,
 		carrier, label, tn, "shipped", nullIfEmpty(orderRef), nullIfEmpty(itemSummary),
-		nullIfEmpty(eta), now, now)
+		nullIfEmpty(eta), now, now, profile)
 	if err != nil {
 		return 0, "", fmt.Errorf("shipment insert: %w", err)
 	}
@@ -860,9 +895,16 @@ func (d *DB) Restore(shipmentID int64) (bool, error) {
 }
 
 // ListShipments returns active (soonest ETA first), then delivered and
-// archived (newest first) — each shipment exactly once.
-func (d *DB) ListShipments() ([]Shipment, error) {
-	rows, err := d.sql.Query("SELECT * FROM shipments")
+// archived (newest first) — each shipment exactly once. profile > 0
+// restricts to one board partition; 0 returns every profile.
+func (d *DB) ListShipments(profile int64) ([]Shipment, error) {
+	query := "SELECT * FROM shipments"
+	var args []any
+	if profile > 0 {
+		query += " WHERE profile_id = ?"
+		args = append(args, profile)
+	}
+	rows, err := d.sql.Query(query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list shipments: %w", err)
 	}
@@ -874,7 +916,7 @@ func (d *DB) ListShipments() ([]Shipment, error) {
 			&s.OrderRef, &s.ItemSummary, &s.ETA, &s.ShippedAt, &s.DeliveredAt,
 			&s.ArchivedAt, &s.PreArchiveStatus, &s.FirstSeenAt, &s.LastEmailAt,
 			&s.LastMessageID, &s.EmailCount, &s.Manual, &s.LastCheckedAt, &s.TrackingDetail,
-			&s.OrderID); err != nil {
+			&s.OrderID, &s.ProfileID); err != nil {
 			return nil, fmt.Errorf("scan shipment: %w", err)
 		}
 		all = append(all, s)
@@ -1217,6 +1259,139 @@ func (d *DB) UpdateItemSummary(shipmentID int64, itemSummary string) error {
 	return err
 }
 
+// --- profiles ---------------------------------------------------------------
+
+// defaultProfileID returns the lowest profile id (the seeded default).
+// init() guarantees at least one profile exists.
+func (d *DB) defaultProfileID() int64 {
+	var id int64
+	if err := d.sql.QueryRow("SELECT id FROM profiles ORDER BY id LIMIT 1").
+		Scan(&id); err != nil {
+		return 1
+	}
+	return id
+}
+
+// ProfileExists reports whether a profile id is present.
+func (d *DB) ProfileExists(id int64) bool {
+	var one int
+	return d.sql.QueryRow("SELECT 1 FROM profiles WHERE id = ?", id).Scan(&one) == nil
+}
+
+// ListProfiles returns every profile with its non-archived shipment count.
+func (d *DB) ListProfiles() ([]Profile, error) {
+	rows, err := d.sql.Query(`SELECT p.id, p.name, p.created_at,
+	        (SELECT COUNT(*) FROM shipments s
+	            WHERE s.profile_id = p.id AND s.status != ?)
+	    FROM profiles p ORDER BY p.id`, archived)
+	if err != nil {
+		return nil, fmt.Errorf("list profiles: %w", err)
+	}
+	defer rows.Close()
+	var out []Profile
+	for rows.Next() {
+		var p Profile
+		if err := rows.Scan(&p.ID, &p.Name, &p.CreatedAt, &p.Active); err != nil {
+			return nil, fmt.Errorf("scan profile: %w", err)
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// validProfileName normalises and validates a profile display name.
+func validProfileName(name string) (string, string) {
+	name = wsRe.ReplaceAllString(strings.TrimSpace(name), " ")
+	if name == "" {
+		return "", "Profile name is required."
+	}
+	if len(name) > 40 {
+		return "", "Profile name looks too long."
+	}
+	return name, ""
+}
+
+// CreateProfile adds a new board partition. Returns (id, nil) or
+// (0, errorMessage). Names are unique case-insensitively.
+func (d *DB) CreateProfile(name string) (int64, string, error) {
+	name, errMsg := validProfileName(name)
+	if errMsg != "" {
+		return 0, errMsg, nil
+	}
+	var dup int
+	if err := d.sql.QueryRow("SELECT 1 FROM profiles WHERE name = ?", name).
+		Scan(&dup); err == nil {
+		return 0, "A profile with that name already exists.", nil
+	}
+	res, err := d.sql.Exec("INSERT INTO profiles (name, created_at) VALUES (?,?)",
+		name, UTCNowISO())
+	if err != nil {
+		return 0, "", fmt.Errorf("insert profile: %w", err)
+	}
+	id, _ := res.LastInsertId()
+	return id, "", nil
+}
+
+// RenameProfile changes a profile's display name. Returns found + message.
+func (d *DB) RenameProfile(id int64, name string) (bool, string, error) {
+	name, errMsg := validProfileName(name)
+	if errMsg != "" {
+		return false, errMsg, nil
+	}
+	var dup int
+	if err := d.sql.QueryRow("SELECT 1 FROM profiles WHERE name = ? AND id != ?",
+		name, id).Scan(&dup); err == nil {
+		return false, "A profile with that name already exists.", nil
+	}
+	res, err := d.sql.Exec("UPDATE profiles SET name = ? WHERE id = ?", name, id)
+	if err != nil {
+		return false, "", fmt.Errorf("rename profile: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return false, "Profile not found.", nil
+	}
+	return true, "", nil
+}
+
+// DeleteProfile removes an empty profile. Profiles still holding shipments
+// must be emptied first (move or delete their rows) — no silent data loss.
+func (d *DB) DeleteProfile(id int64) (bool, string, error) {
+	var exists int
+	if err := d.sql.QueryRow("SELECT 1 FROM profiles WHERE id = ?", id).
+		Scan(&exists); err != nil {
+		return false, "Profile not found.", nil
+	}
+	var total int
+	if err := d.sql.QueryRow("SELECT COUNT(*) FROM profiles").Scan(&total); err == nil &&
+		total <= 1 {
+		return false, "Can't delete the last profile.", nil
+	}
+	var held int
+	if err := d.sql.QueryRow("SELECT COUNT(*) FROM shipments WHERE profile_id = ?",
+		id).Scan(&held); err == nil && held > 0 {
+		return false, fmt.Sprintf("Profile still holds %d shipment(s) — move them first.", held), nil
+	}
+	if _, err := d.sql.Exec("DELETE FROM profiles WHERE id = ?", id); err != nil {
+		return false, "", fmt.Errorf("delete profile: %w", err)
+	}
+	return true, "", nil
+}
+
+// MoveShipment reassigns a shipment to another profile. Returns found.
+func (d *DB) MoveShipment(shipmentID, profileID int64) (bool, error) {
+	if !d.ProfileExists(profileID) {
+		return false, nil
+	}
+	res, err := d.sql.Exec("UPDATE shipments SET profile_id = ? WHERE id = ?",
+		profileID, shipmentID)
+	if err != nil {
+		return false, fmt.Errorf("move shipment: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
 // --- orders ----------------------------------------------------------------
 
 const orderColumns = `id, retailer, order_ref, items, status, last_subject,
@@ -1400,7 +1575,7 @@ func (d *DB) ShipmentsForOrder(orderID int64) ([]Shipment, error) {
 			&s.OrderRef, &s.ItemSummary, &s.ETA, &s.ShippedAt, &s.DeliveredAt,
 			&s.ArchivedAt, &s.PreArchiveStatus, &s.FirstSeenAt, &s.LastEmailAt,
 			&s.LastMessageID, &s.EmailCount, &s.Manual, &s.LastCheckedAt, &s.TrackingDetail,
-			&s.OrderID); err != nil {
+			&s.OrderID, &s.ProfileID); err != nil {
 			return nil, fmt.Errorf("scan shipment: %w", err)
 		}
 		out = append(out, s)

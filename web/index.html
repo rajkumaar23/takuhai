@@ -437,13 +437,14 @@
   [data-theme="light"] .sheet-tn{color:rgba(60,60,67,.72)}
 
   /* ---------- Profile switcher ---------- */
+  .profile-wrap{position:relative;display:inline-flex;flex:none;max-width:34vw}
   .profile-pill{
     position:relative;flex:none;display:inline-flex;align-items:center;gap:7px;height:31px;
     padding:0 11px;border-radius:999px;border:0.5px solid var(--hairline);
     background:var(--glass-fill-hi);color:var(--label);font-size:13px;font-weight:600;
-    letter-spacing:-.01em;cursor:pointer;box-shadow:inset 0 0.5px 0 var(--rim);max-width:34vw;
+    letter-spacing:-.01em;cursor:pointer;box-shadow:inset 0 0.5px 0 var(--rim);max-width:100%;
   }
-  .profile-pill:active{opacity:.8}
+  .profile-pill:active{transform:scale(.95);opacity:.8}
   .profile-pill .who{width:16px;height:16px;border-radius:50%;background:var(--blue);color:#fff;
     display:grid;place-items:center;font-size:9.5px;font-weight:700;flex:none;
     text-transform:uppercase}
@@ -500,11 +501,13 @@
 <header>
   <img class="logo" src="/assets/logo.png" alt="" width="26" height="26">
   <h1>Takuhai<span class="jp">宅配</span></h1>
+  <div class="profile-wrap" id="profilewrap">
   <div class="profile-pill" id="profilebtn" hidden role="button" tabindex="0" aria-label="Switch profile">
     <span class="who" id="profile-initial">A</span>
     <span class="pname" id="profile-name">All</span>
     <svg class="chev-s" viewBox="0 0 9 5.5" fill="none"><path d="M1 1l3.5 3.5L8 1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
-    <div class="profile-menu glass" id="profilemenu" role="menu"></div>
+  </div>
+  <div class="profile-menu glass" id="profilemenu" role="menu"></div>
   </div>
   <div id="sync">loading…</div>
   <button class="icon-btn" id="themebtn" title="Theme" aria-label="Cycle theme"></button>
@@ -1227,7 +1230,7 @@ $("#profilebtn").addEventListener("click",(ev)=>{
   $("#profilemenu").classList.toggle("open");
 });
 document.addEventListener("click",(ev)=>{
-  if(!ev.target.closest("#profilebtn")) $("#profilemenu").classList.remove("open");
+  if(!ev.target.closest("#profilebtn") && !ev.target.closest("#profilemenu")) $("#profilemenu").classList.remove("open");
 });
 $("#profilemenu").addEventListener("click", async (ev)=>{
   if(ev.target.closest("#pm-add")){ addProfileFromMenu(); return; }

@@ -6,6 +6,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -44,6 +45,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/profiles", s.createProfile)
 	mux.HandleFunc("POST /api/profiles/{id}/rename", s.renameProfile)
 	mux.HandleFunc("POST /api/profiles/{id}/delete", s.deleteProfile)
+	mux.HandleFunc("POST /api/profiles/{id}/browser", s.setProfileBrowser)
 	mux.HandleFunc("GET /api/status", s.status)
 	mux.HandleFunc("GET /api/shipments/{id}/events", s.getEvents)
 	mux.HandleFunc("POST /api/shipments/{id}/events", s.addEvents)
@@ -574,6 +576,47 @@ func (s *Server) deleteProfile(w http.ResponseWriter, r *http.Request) {
 			status = 404
 		}
 		writeJSON(w, status, map[string]any{"ok": false, "error": errMsg})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// setProfileBrowser points a household profile at its own CDP-enabled
+// browser (its member's signed-in Amazon/AliExpress session); an empty
+// cdp_url falls back to the global BRAVE_CDP_URL. The endpoint is stored as
+// runtime data — it never enters git.
+func (s *Server) setProfileBrowser(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	body, ok := readBody(w, r)
+	if !ok {
+		return
+	}
+	var data struct {
+		CDPURL string `json:"cdp_url"`
+	}
+	if err := json.Unmarshal(body, &data); err != nil {
+		writeErr(w, 400, "Invalid JSON body.")
+		return
+	}
+	u := strings.TrimSpace(data.CDPURL)
+	if u != "" {
+		parsed, err := url.Parse(u)
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") ||
+			parsed.Host == "" || len(u) > 200 {
+			writeErr(w, 400, "Browser URL must be http(s)://host:port.")
+			return
+		}
+	}
+	found, err := s.db.SetProfileBrowser(id, u)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if !found {
+		writeErr(w, 404, "Profile not found.")
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})

@@ -93,6 +93,11 @@ type Profile struct {
 	ID        int64  `json:"id"`
 	Name      string `json:"name"`
 	CreatedAt string `json:"created_at"`
+	// CDPURL, when set, routes this profile's browser-tracked shipments
+	// (amazon/aliexpress and any CDP carrier) through that Chromium's CDP
+	// endpoint instead of the global BRAVE_CDP_URL — so each household
+	// member's parcels are tracked from their own signed-in browser.
+	CDPURL *string `json:"cdp_url"`
 	Active    int    `json:"active"` // non-archived shipments
 }
 
@@ -258,7 +263,8 @@ CREATE TABLE IF NOT EXISTS scanned_messages (
 CREATE TABLE IF NOT EXISTS profiles (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL UNIQUE COLLATE NOCASE,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    cdp_url TEXT
 );
 `
 
@@ -298,6 +304,8 @@ func (d *DB) init() error {
 		"profile_id INTEGER NOT NULL DEFAULT 1"} {
 		_, _ = d.sql.Exec("ALTER TABLE shipments ADD COLUMN " + col) // ignore if present
 	}
+	// profiles.cdp_url arrived after v0.15.0 (per-profile browser routing).
+	_, _ = d.sql.Exec("ALTER TABLE profiles ADD COLUMN cdp_url TEXT") // ignore if present
 	_, _ = d.sql.Exec("CREATE INDEX IF NOT EXISTS idx_shipments_order ON shipments(order_id)")
 	// One-time cleanup: older builds re-inserted scan history every poll
 	// because the UNIQUE(shipment_id, at, description) index treats NULL
@@ -757,10 +765,41 @@ func (d *DB) AddShipmentManual(carrier, trackingNumber string,
 // Amazon splits orders across shipments and the ship mails often carry no
 // extractable tracking number, so the order's tracker pages (walked over CDP)
 // are the reliable discovery source. Same duplicate guard as AddShipmentManual.
-// Discovered parcels join the default profile.
-func (d *DB) AddShipmentDiscovered(carrier, trackingNumber, orderRef, eta string) (int64, string, error) {
+// profileID 0 puts the row on the default profile; discovered parcels join the
+// profile of the browser whose order revealed them.
+func (d *DB) AddShipmentDiscovered(carrier, trackingNumber, orderRef, eta string, profileID int64) (int64, string, error) {
 	return d.addShipmentRow(carrier, trackingNumber, orderRef, "", eta,
-		"discovered", "auto-discovered from the carrier's parcel tracker", 0)
+		"discovered", "auto-discovered from the carrier's parcel tracker", profileID)
+}
+
+// AEManualShipment is an active AliExpress shipment that carries its own
+// order_ref — the manual-add path for parcels whose orders never entered the
+// mail-fed orders table (e.g. a household member's own account).
+type AEManualShipment struct {
+	ID        int64
+	OrderRef  string
+	ProfileID int64
+}
+
+// ManualAliExpressShipments lists active AliExpress rows with an order_ref,
+// so the sweep can walk their tracking pages from the owner's browser.
+func (d *DB) ManualAliExpressShipments() ([]AEManualShipment, error) {
+	rows, err := d.sql.Query(`SELECT id, order_ref, profile_id FROM shipments
+	    WHERE carrier = 'aliexpress' AND order_ref IS NOT NULL AND order_ref != ''
+	      AND status IN ('shipped','in_transit','out_for_delivery')`)
+	if err != nil {
+		return nil, fmt.Errorf("manual aliexpress rows: %w", err)
+	}
+	defer rows.Close()
+	var out []AEManualShipment
+	for rows.Next() {
+		var m AEManualShipment
+		if err := rows.Scan(&m.ID, &m.OrderRef, &m.ProfileID); err != nil {
+			return nil, fmt.Errorf("scan manual aliexpress: %w", err)
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
 }
 
 func (d *DB) addShipmentRow(carrier, trackingNumber, orderRef, itemSummary,
@@ -1071,6 +1110,7 @@ type TrackingCandidate struct {
 	Carrier        string
 	TrackingNumber string
 	Status         string
+	ProfileID      int64 // whose browser tracks it (profiles.cdp_url)
 }
 
 // ErrNotFound is returned when a referenced shipment does not exist.
@@ -1157,7 +1197,7 @@ func (d *DB) InjectEvents(shipmentID int64, events []TrackingEventIn,
 func (d *DB) TrackingCandidates(archiveHours int) ([]TrackingCandidate, error) {
 	cutoff := time.Now().UTC().Add(-time.Duration(archiveHours) * time.Hour).
 		Format("2006-01-02T15:04:05Z")
-	rows, err := d.sql.Query(`SELECT id, carrier, tracking_number, status FROM shipments
+	rows, err := d.sql.Query(`SELECT id, carrier, tracking_number, status, profile_id FROM shipments
 	   WHERE tracking_number IS NOT NULL
 	     AND (status IN ('shipped','in_transit','out_for_delivery')
 	          OR (status = 'delivered' AND delivered_at IS NOT NULL
@@ -1171,7 +1211,7 @@ func (d *DB) TrackingCandidates(archiveHours int) ([]TrackingCandidate, error) {
 	var out []TrackingCandidate
 	for rows.Next() {
 		var c TrackingCandidate
-		if err := rows.Scan(&c.ID, &c.Carrier, &c.TrackingNumber, &c.Status); err != nil {
+		if err := rows.Scan(&c.ID, &c.Carrier, &c.TrackingNumber, &c.Status, &c.ProfileID); err != nil {
 			return nil, fmt.Errorf("scan candidate: %w", err)
 		}
 		out = append(out, c)
@@ -1280,7 +1320,7 @@ func (d *DB) ProfileExists(id int64) bool {
 
 // ListProfiles returns every profile with its non-archived shipment count.
 func (d *DB) ListProfiles() ([]Profile, error) {
-	rows, err := d.sql.Query(`SELECT p.id, p.name, p.created_at,
+	rows, err := d.sql.Query(`SELECT p.id, p.name, p.created_at, p.cdp_url,
 	        (SELECT COUNT(*) FROM shipments s
 	            WHERE s.profile_id = p.id AND s.status != ?)
 	    FROM profiles p ORDER BY p.id`, archived)
@@ -1291,7 +1331,7 @@ func (d *DB) ListProfiles() ([]Profile, error) {
 	var out []Profile
 	for rows.Next() {
 		var p Profile
-		if err := rows.Scan(&p.ID, &p.Name, &p.CreatedAt, &p.Active); err != nil {
+		if err := rows.Scan(&p.ID, &p.Name, &p.CreatedAt, &p.CDPURL, &p.Active); err != nil {
 			return nil, fmt.Errorf("scan profile: %w", err)
 		}
 		out = append(out, p)
@@ -1376,6 +1416,22 @@ func (d *DB) DeleteProfile(id int64) (bool, string, error) {
 		return false, "", fmt.Errorf("delete profile: %w", err)
 	}
 	return true, "", nil
+}
+
+// SetProfileBrowser points a profile at its own CDP-enabled browser
+// (http(s)://host:port). An empty url clears it back to the global
+// BRAVE_CDP_URL. Returns found.
+func (d *DB) SetProfileBrowser(id int64, url string) (bool, error) {
+	var val any = strings.TrimSpace(url)
+	if val == "" {
+		val = nil
+	}
+	res, err := d.sql.Exec("UPDATE profiles SET cdp_url = ? WHERE id = ?", val, id)
+	if err != nil {
+		return false, fmt.Errorf("set profile browser: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 // MoveShipment reassigns a shipment to another profile. Returns found.

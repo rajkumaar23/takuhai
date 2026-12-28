@@ -233,6 +233,14 @@ type Provider interface {
 	Fetch(numbers []string) (map[string]TrackingResult, error)
 }
 
+// BrowserProvider is a Provider that drives a user's browser and can be
+// pointed at a specific browser endpoint per household profile ("" = the
+// global BRAVE_CDP_URL). profileID attributes rows the browser discovers.
+type BrowserProvider interface {
+	Provider
+	FetchInBrowser(numbers []string, browser string, profileID int64) (map[string]TrackingResult, error)
+}
+
 // ProvidersFor builds the carrier->provider map from config. Official API
 // credentials take precedence; the user's browser (CDP)
 // is the keyless fallback for every carrier. d (may be nil) lets the CDP

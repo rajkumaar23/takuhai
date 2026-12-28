@@ -166,7 +166,7 @@ func (s *aliExpressSweeper) fetchOrder(orderID string) (aliExpressParcel, error)
 }
 
 // applyAliExpressParcel upserts the shipment for one walked parcel and
-// applies the result (forward-only ladder). The tracking page is the trusted
+// applies the result. The tracking page is the trusted
 // source for the number, so no PlausibleTN gate here — unlike the LLM-fed
 // mail path. Status goes through refineStatus (LLM first, latest scan as
 // hard guard, keywords as fallback) — the same arbiter the carrier pass uses.

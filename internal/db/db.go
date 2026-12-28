@@ -20,13 +20,12 @@ import (
 	"github.com/rajkumaar23/takuhai/internal/carriers"
 )
 
-// statusOrder is the forward-only status ladder; a shipment never
-// regresses down it.
+// statusOrder ranks the delivery stages.
 var statusOrder = map[string]int{
 	"shipped": 1, "in_transit": 2, "out_for_delivery": 3, "delivered": 4,
 }
 
-// StatusRank returns the forward-only ladder rank of a status (0 = unknown).
+// StatusRank returns the ladder rank of a status (0 = unknown).
 func StatusRank(status string) int { return statusOrder[status] }
 
 const archived = "archived"
@@ -411,10 +410,12 @@ func (d *DB) LatestCarrierEvents() (map[int64]TrackingEvent, error) {
 	return out, rows.Err()
 }
 
-// ApplyTracking applies one provider result with the forward-only ladder.
-// Always stamps last_checked_at; updates status only when further up the
-// ladder. A delivered result sets delivered_at (starting the archive
-// countdown). Returns true when the status changed.
+// ApplyTracking applies one provider result. Always stamps last_checked_at;
+// updates status in either direction — a postponed delivery genuinely returns
+// a parcel to transit. A delivered row is terminal for automatic updates
+// (manual repair handles a wrong delivered stamp). A delivered result sets
+// delivered_at (starting the archive countdown). Returns true when the status
+// changed.
 func (d *DB) ApplyTracking(shipmentID int64, result TrackResult, currentStatus string) (bool, error) {
 	now := UTCNowISO()
 	// Carry a provider-known estimated delivery date in when the shipment
@@ -428,7 +429,8 @@ func (d *DB) ApplyTracking(shipmentID int64, result TrackResult, currentStatus s
 	detail := nullIfEmpty(strings.TrimSpace(result.Detail))
 	status := result.Status
 	changed := false
-	if rank, ok := statusOrder[status]; ok && rank > statusOrder[currentStatus] {
+	rank, known := statusOrder[status]
+	if known && rank != statusOrder[currentStatus] && currentStatus != "delivered" {
 		if status == "delivered" {
 			_, err := d.sql.Exec(`UPDATE shipments
 			   SET status = ?, delivered_at = COALESCE(delivered_at, ?),

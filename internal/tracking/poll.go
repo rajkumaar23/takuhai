@@ -21,8 +21,8 @@ type PollStats struct {
 }
 
 // PollTracking runs one tracking pass over every eligible shipment and
-// applies forward-only status updates. One bad provider never kills the
-// pass; per-number failures are logged and skipped.
+// applies the model's status classification in either direction. One bad
+// provider never kills the pass; per-number failures are logged and skipped.
 //
 // providers is supplied by the caller (not built here) so the SAME provider
 // instances — and the CDP providers' cached tracker tab — survive across

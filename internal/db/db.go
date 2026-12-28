@@ -430,7 +430,11 @@ func (d *DB) ApplyTracking(shipmentID int64, result TrackResult, currentStatus s
 	status := result.Status
 	changed := false
 	rank, known := statusOrder[status]
+	// The delivered guard runs in SQL, not just on the caller's snapshot:
+	// a manual mark-delivered can land while this pass's carrier fetch is
+	// in flight, so the passed status may already be stale.
 	if known && rank != statusOrder[currentStatus] && currentStatus != "delivered" {
+		wrote := false
 		if status == "delivered" {
 			_, err := d.sql.Exec(`UPDATE shipments
 			   SET status = ?, delivered_at = COALESCE(delivered_at, ?),
@@ -440,25 +444,34 @@ func (d *DB) ApplyTracking(shipmentID int64, result TrackResult, currentStatus s
 			if err != nil {
 				return false, fmt.Errorf("apply delivered: %w", err)
 			}
+			wrote = true
 		} else {
-			_, err := d.sql.Exec(`UPDATE shipments
+			res, err := d.sql.Exec(`UPDATE shipments
 			   SET status = ?, tracking_detail = COALESCE(?, tracking_detail),
 			       last_checked_at = ?
-			   WHERE id = ?`, status, detail, now, shipmentID)
+			   WHERE id = ? AND status != 'delivered'`, status, detail, now, shipmentID)
 			if err != nil {
 				return false, fmt.Errorf("apply status: %w", err)
 			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return false, fmt.Errorf("apply status rows: %w", err)
+			}
+			wrote = n > 0
 		}
-		detailTxt := fmt.Sprintf("%s->%s", currentStatus, status)
-		if detail != nil {
-			detailTxt += fmt.Sprintf(" (%s)", *detail)
+		if wrote {
+			detailTxt := fmt.Sprintf("%s->%s", currentStatus, status)
+			if detail != nil {
+				detailTxt += fmt.Sprintf(" (%s)", *detail)
+			}
+			if _, err := d.sql.Exec(`INSERT INTO events (shipment_id, kind, detail, at)
+			   VALUES (?,?,?,?)`, shipmentID, "tracking", detailTxt, now); err != nil {
+				return false, fmt.Errorf("event insert: %w", err)
+			}
+			changed = true
 		}
-		if _, err := d.sql.Exec(`INSERT INTO events (shipment_id, kind, detail, at)
-		   VALUES (?,?,?,?)`, shipmentID, "tracking", detailTxt, now); err != nil {
-			return false, fmt.Errorf("event insert: %w", err)
-		}
-		changed = true
-	} else {
+	}
+	if !changed {
 		_, err := d.sql.Exec(`UPDATE shipments
 		   SET tracking_detail = COALESCE(?, tracking_detail), last_checked_at = ?
 		   WHERE id = ?`, detail, now, shipmentID)

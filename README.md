@@ -29,7 +29,7 @@ Takuhai (宅配 — Japanese for "home delivery") watches your shipments and kee
 - **Why a browser, not APIs** — every major carrier's tracking API is shipper/business-gated, and FedEx's consumer tracking data is further gated by Akamai *profile trust* (only an established, human-like browser session passes). Driving your own real browser sidesteps both walls — no aggregators, no stored credentials, no bot-evasion.
 - **AI-first email ingestion** — every new email gets exactly one verdict from a local LLM (any OpenAI-compatible endpoint — vLLM, Ollama, llama.cpp; bodies never leave your network): is it a shipment, is it a retailer order, and which carrier / tracking number / item / order number / status it carries. One call per email, deduped by Message-ID, so cost scales with *new* mail (~30/day for a typical inbox), not mailbox size. A thin shape guard rejects tracking numbers that can't belong to the claimed carrier (a hallucination check, not a second opinion), and the deterministic regex path remains as a fallback whenever the endpoint is unreachable. The "emails scanned" figure counts each email exactly once — deduped by Message-ID in the database — so it reflects *newly ingested* mail, not fetches: re-fetching the same-day window on every poll never inflates it (older builds counted fetches and drifted hundreds per day).
 - **Order reconciliation** — the mailbox poll also reads retailer order emails (confirmations, shipping notices, refund alerts — the mails that usually carry *no* tracking number) into an `orders` table, then links every shipment to the order it belongs to: by order number first, then by any tracking number the order's mail mentions. Linked cards show an order chip (retailer · order number · item). `GET /api/orders`, `GET|POST /api/reconcile`; `takuhai backfill-orders` seeds the table from a mailbox window. Reconcile runs after every poll so links stay fresh.
-- **Household profiles** — the board partitions into named profiles so housemates each see only their own parcels. A header dropdown switches boards per browser (choice lives in `localStorage`, so two laptops can sit on the same instance and show different boards); a second profile makes the add form ask who the parcel is for, and every card carries a one-tap hand-off button to the next profile. Each profile can also route its live browser tracking through that member's own CDP browser, using their own signed-in retailer sessions. It is a display partition, not an access boundary — there is no authentication; anyone reaching the instance can switch boards.
+- **Household profiles** — the board partitions into named profiles so housemates each see only their own parcels. A header dropdown switches boards per browser (choice lives in `localStorage`, so two laptops can sit on the same instance and show different boards); a second profile makes the add form ask who the parcel is for, and every card carries a one-tap hand-off button to the next profile. Each profile can also route its live browser tracking through that member's own CDP browser, using their own signed-in retailer sessions, and ingest its own IMAP mailbox so that member's shipping emails land on their board. It is a display partition, not an access boundary — there is no authentication; anyone reaching the instance can switch boards.
 - **Automatic soft-archive** — deliveries move to the archive 48h later; one tap to restore. There is no human-driven "mark as delivered" — status is derived from the scan timeline (the most advanced recognized scan wins, with an LLM fallback for text no keyword recognizes) and only ever moves forward.
 - **Apple-inspired UI** — dark/light, mobile-first, tap-to-copy tracking numbers, carrier tracking links, and a per-shipment scan timeline. Each card's LATEST line is the newest structured carrier scan (stage · location · time), consistent across carriers, falling back to the page summary only when a shipment has no scan history. Properly PWA-installable: web app manifest with maskable icons, standalone display mode, and `safe-area-inset` handling so the header stays clear of the notch / Dynamic Island when added to a phone's home screen.
 - **Go, minimal deps** — one static binary (`CGO_ENABLED=0`); only three maintained libraries: `modernc.org/sqlite` (pure-Go SQLite), `emersion/go-imap`, and `coder/websocket`.
@@ -137,6 +137,20 @@ and never enter git.
 
 There is no auth: profiles organize the board, they do not gate access — run
 the instance on a trusted network.
+
+### Per-member mailboxes
+
+A profile may also carry its own IMAP mailbox (`profiles.imap_host/port/user/pass`,
+set via the envelope action on a profile-menu row or
+`POST /api/profiles/<id>/imap {"host": "...", "port": 993, "user": "...", "pass": "..."}`;
+blank all = removed). Each polling pass fans out over the env mailbox
+(`IMAP_HOST/...`, attributed to the default profile) *and* every profile
+mailbox, each with its own `sync_state` checkpoint — shipping emails found in
+a member's mailbox create rows on **that member's** board. The password is
+write-only: it is stored as runtime data in SQLite, is never returned by any
+endpoint, and never enters git. Use a mailbox-provider *app password* with
+read-only IMAP access; like everything else here it assumes a trusted
+network, since the instance itself is unauthenticated.
 
 ## License
 

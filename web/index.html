@@ -443,7 +443,7 @@
     background:var(--glass-fill-hi);color:var(--label);font-size:13px;font-weight:600;
     letter-spacing:-.01em;cursor:pointer;box-shadow:inset 0 0.5px 0 var(--rim);max-width:34vw;
   }
-  .profile-pill:active{transform:scale(.95);opacity:.8}
+  .profile-pill:active{opacity:.8}
   .profile-pill .who{width:16px;height:16px;border-radius:50%;background:var(--blue);color:#fff;
     display:grid;place-items:center;font-size:9.5px;font-weight:700;flex:none;
     text-transform:uppercase}
@@ -476,6 +476,7 @@
   .pm-edit{flex:1;font:inherit;font-size:14px;color:var(--label);background:var(--glass-fill);
     border:0.5px solid var(--blue);border-radius:8px;padding:4px 8px;outline:none;min-width:0}
   .pm-edit::placeholder{color:var(--placeholder)}
+.pm-mail{display:flex;flex-direction:column;gap:6px;flex:1;padding:3px 0}
   .pm-act.on{color:var(--blue);border-color:var(--blue)}
   /* Phones: the pill sits right of centre, so a pill-anchored menu overflows
      the right edge (counts + row actions off-screen). Open it as a fixed
@@ -1083,16 +1084,16 @@ function updatePill(){
 }
 function renderProfileMenu(){
   const m=$("#profilemenu");
-  const row=(pid,label,count,sel,editable,hasBrowser)=>`
+  const row=(pid,label,count,sel,editable,hasBrowser,hasMail)=>`
     <div class="pm-item" data-pid="${pid}" role="menuitem">
       <span class="pm-check">${sel?"✓":""}</span>
       <span class="pm-name">${escapeHtml(label)}</span>
       ${count!==null?`<span class="pm-count">${count}</span>`:""}
-      ${editable?`<button class="pm-act${hasBrowser?" on":""}" data-pact="browser" data-pid="${pid}" title="This member's browser" aria-label="This member's browser"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.4 4 5.6 4 9s-1.5 6.6-4 9c-2.5-2.4-4-5.6-4-9S9.5 5.4 12 3Z"/></svg></button><button class="pm-act" data-pact="rename" data-pid="${pid}" title="Rename" aria-label="Rename"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg></button><button class="pm-act danger" data-pact="del" data-pid="${pid}" title="Delete" aria-label="Delete"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg></button>`:""}
+      ${editable?`<button class="pm-act${hasBrowser?" on":""}" data-pact="browser" data-pid="${pid}" title="This member's browser" aria-label="This member's browser"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.4 4 5.6 4 9s-1.5 6.6-4 9c-2.5-2.4-4-5.6-4-9S9.5 5.4 12 3Z"/></svg></button><button class="pm-act${hasMail?" on":""}" data-pact="mail" data-pid="${pid}" title="This member's mailbox" aria-label="This member's mailbox"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/></svg></button><button class="pm-act" data-pact="rename" data-pid="${pid}" title="Rename" aria-label="Rename"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg></button><button class="pm-act danger" data-pact="del" data-pid="${pid}" title="Delete" aria-label="Delete"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg></button>`:""}
     </div>`;
   m.innerHTML =
-    row("all","All",null,curProfile==="all",false,false)+
-    PROFILES.map(p=>row(p.id,p.name,p.active,String(curProfile)===String(p.id),true,!!p.cdp_url)).join("")+
+    row("all","All",null,curProfile==="all",false,false,false)+
+    PROFILES.map(p=>row(p.id,p.name,p.active,String(curProfile)===String(p.id),true,!!p.cdp_url,!!p.imap_configured)).join("")+
     `<div class="pm-sep"></div>
      <div class="pm-new"><input id="pm-newname" placeholder="New profile…" maxlength="40" autocomplete="off">
      <button class="pm-act" id="pm-add" title="Add profile" aria-label="Add profile"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg></button></div>`;
@@ -1160,6 +1161,54 @@ function startProfileBrowser(pid){
   input.addEventListener("blur",()=>finish(true));
   input.addEventListener("click",e=>e.stopPropagation());
 }
+function startProfileMail(pid){
+  const item=document.querySelector(`#profilemenu .pm-item[data-pid="${pid}"]`);
+  if(!item) return;
+  const nameEl=item.querySelector(".pm-name");
+  const p=profileById(pid);
+  const curHost=p&&p.imap_host?p.imap_host:"";
+  const curUser=p&&p.imap_user?p.imap_user:"";
+  nameEl.innerHTML=`<div class="pm-mail">
+    <input class="pm-edit" id="pmi-host" value="${escapeHtml(curHost)}" maxlength="253" autocomplete="off" spellcheck="false" placeholder="IMAP host (imap.example.com)">
+    <input class="pm-edit" id="pmi-user" value="${escapeHtml(curUser)}" maxlength="254" autocomplete="off" spellcheck="false" placeholder="Mailbox email">
+    <input class="pm-edit" id="pmi-pass" type="password" maxlength="512" autocomplete="new-password" placeholder="${p&&p.imap_configured?"App password (re-type to update; all blank = remove)":"App password"}">
+  </div>`;
+  const inputs=["#pmi-host","#pmi-user","#pmi-pass"].map(s=>nameEl.querySelector(s));
+  inputs[0].focus();
+  let settled=false;
+  const finish=async(save)=>{
+    if(settled) return; settled=true;
+    if(save){
+      const host=inputs[0].value.trim(), user=inputs[1].value.trim(), pass=inputs[2].value;
+      if(!host && !user && !pass.trim()){
+        if(p && p.imap_configured){
+          const r=await fetch(`/api/profiles/${pid}/imap`,{method:"POST",
+            headers:{"Content-Type":"application/json"},body:JSON.stringify({host:"",user:"",pass:""})});
+          if(!r.ok){ const d=await r.json().catch(()=>({})); toast(d.error||"Could not remove mailbox"); }
+          else toast("Mailbox removed");
+        }
+      } else if(!host || !user || !pass.trim()){
+        toast("Host, email and password are all required");
+      } else {
+        const r=await fetch(`/api/profiles/${pid}/imap`,{method:"POST",
+          headers:{"Content-Type":"application/json"},body:JSON.stringify({host,user,pass})});
+        if(!r.ok){ const d=await r.json().catch(()=>({})); toast(d.error||"Could not save mailbox"); }
+        else toast("Mailbox connected — her parcels now flow to her board");
+      }
+    }
+    loadProfiles();
+  };
+  for(const input of inputs){
+    input.addEventListener("keydown",e=>{
+      if(e.key==="Enter"){ e.preventDefault(); finish(true); }
+      else if(e.key==="Escape"){ e.preventDefault(); finish(false); }
+    });
+    input.addEventListener("blur",()=>setTimeout(()=>{
+      if(!item.contains(document.activeElement)) finish(true);
+    },0));
+    input.addEventListener("click",e=>e.stopPropagation());
+  }
+}
 async function addProfileFromMenu(){
   const input=$("#pm-newname");
   const val=(input?input.value:"").trim();
@@ -1187,6 +1236,7 @@ $("#profilemenu").addEventListener("click", async (ev)=>{
     const pid=Number(actBtn.dataset.pid);
     if(actBtn.dataset.pact==="rename"){ startProfileRename(pid); }
     else if(actBtn.dataset.pact==="browser"){ startProfileBrowser(pid); }
+    else if(actBtn.dataset.pact==="mail"){ startProfileMail(pid); }
     else{
       if(actBtn.dataset.confirm!=="1"){
         actBtn.dataset.confirm="1";

@@ -104,6 +104,7 @@ func fetchByProfile(prov Provider, items []db.TrackingCandidate,
 		}
 		r, err := prov.Fetch(tns)
 		if err != nil {
+			slog.Warn("tracking provider batch failed", "provider", prov.Name(), "err", err)
 			return nil, true
 		}
 		return r, false

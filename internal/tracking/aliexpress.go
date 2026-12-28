@@ -75,32 +75,68 @@ func aliExpressTabProfile() carrierProfile {
 // LLM and may be absent on the regex path). Polite: 3s between orders.
 func (s *aliExpressSweeper) Sweep(d *db.DB) AliExpressStats {
 	var stats AliExpressStats
-	if !s.tab.available() {
-		slog.Info("cdp browser: none reachable — aliexpress skipped this cycle")
-		return stats
+	// Household profiles may each point at their own CDP browser (their own
+	// signed-in AliExpress session); mail-fed orders are walked from the
+	// default browser, manually added rows from their owner's browser.
+	browsers := map[int64]string{}
+	if ps, err := d.ListProfiles(); err == nil {
+		for _, p := range ps {
+			if p.CDPURL != nil && *p.CDPURL != "" {
+				browsers[p.ID] = *p.CDPURL
+			}
+		}
 	}
+	swept := map[string]bool{}
 	orders, err := d.ListOrders()
 	if err != nil {
 		slog.Warn("aliexpress: list orders failed", "err", err)
+	} else {
+		for _, o := range orders {
+			if !isAliExpressOrder(o) || o.OrderRef == "" || !aliExpressActive(o.Status) {
+				continue
+			}
+			parcel, err := s.fetchOrder(o.OrderRef, "")
+			if err != nil {
+				slog.Warn("aliexpress track failed", "order", o.OrderRef, "err", err)
+				stats.Errors++
+				continue
+			}
+			if parcel.TrackingNumber == "" {
+				slog.Warn("aliexpress: page carried no tracking number",
+					"order", o.OrderRef)
+				continue
+			}
+			stats.Checked++
+			swept[o.OrderRef] = true
+			s.applyParcel(o.OrderRef, parcel, 0, &stats)
+			time.Sleep(3 * time.Second)
+		}
+	}
+	// Manually added rows (a member's own account — the order never entered
+	// the mail-fed orders table) walk the same page from that member's browser.
+	manual, err := d.ManualAliExpressShipments()
+	if err != nil {
+		slog.Warn("aliexpress: manual rows query failed", "err", err)
 		return stats
 	}
-	for _, o := range orders {
-		if !isAliExpressOrder(o) || o.OrderRef == "" || !aliExpressActive(o.Status) {
-			continue
+	for _, m := range manual {
+		if swept[m.OrderRef] {
+			continue // the order sweep already answered this order
 		}
-		parcel, err := s.fetchOrder(o.OrderRef)
+		parcel, err := s.fetchOrder(m.OrderRef, browsers[m.ProfileID])
 		if err != nil {
-			slog.Warn("aliexpress track failed", "order", o.OrderRef, "err", err)
+			slog.Warn("aliexpress track failed", "order", m.OrderRef,
+				"profile", m.ProfileID, "err", err)
 			stats.Errors++
 			continue
 		}
 		if parcel.TrackingNumber == "" {
 			slog.Warn("aliexpress: page carried no tracking number",
-				"order", o.OrderRef)
+				"order", m.OrderRef)
 			continue
 		}
 		stats.Checked++
-		s.applyParcel(o, parcel, &stats)
+		s.applyParcel(m.OrderRef, parcel, m.ProfileID, &stats)
 		time.Sleep(3 * time.Second)
 	}
 	return stats
@@ -124,9 +160,14 @@ func aliExpressActive(status string) bool {
 
 // fetchOrder walks one order's tracking page. The SPA renders the tracking
 // block asynchronously, so poll until a tracking number shows up.
-func (s *aliExpressSweeper) fetchOrder(orderID string) (aliExpressParcel, error) {
+func (s *aliExpressSweeper) fetchOrder(orderID, browser string) (aliExpressParcel, error) {
 	ctx := context.Background()
-	tab, err := s.tab.getTab(ctx)
+	u := s.tab.resolve(browser)
+	if !s.tab.available(u) {
+		return aliExpressParcel{}, fmt.Errorf(
+			"cdp browser: none reachable at %s — aliexpress skipped", u)
+	}
+	tab, err := s.tab.getTab(ctx, u)
 	if err != nil {
 		return aliExpressParcel{}, err
 	}
@@ -170,8 +211,8 @@ func (s *aliExpressSweeper) fetchOrder(orderID string) (aliExpressParcel, error)
 // source for the number, so no PlausibleTN gate here — unlike the LLM-fed
 // mail path. Status goes through refineStatus (LLM first, latest scan as
 // hard guard, keywords as fallback) — the same arbiter the carrier pass uses.
-func (s *aliExpressSweeper) applyParcel(o db.Order,
-	parcel aliExpressParcel, stats *AliExpressStats) {
+func (s *aliExpressSweeper) applyParcel(orderRef string,
+	parcel aliExpressParcel, profileID int64, stats *AliExpressStats) {
 	d := s.d
 	existing, err := d.ShipmentByTracking("aliexpress", parcel.TrackingNumber)
 	if err != nil {
@@ -191,7 +232,7 @@ func (s *aliExpressSweeper) applyParcel(o db.Order,
 				"tn", parcel.TrackingNumber, "row", existing.ID,
 				"row_tn", existing.TrackingNumber)
 			if existing.OrderRef == nil || *existing.OrderRef == "" {
-				if err := d.SetOrderRef(existing.ID, o.OrderRef); err != nil {
+				if err := d.SetOrderRef(existing.ID, orderRef); err != nil {
 					slog.Warn("aliexpress: order link failed", "row", existing.ID, "err", err)
 				}
 			}
@@ -212,7 +253,7 @@ func (s *aliExpressSweeper) applyParcel(o db.Order,
 		sid, curStatus = existing.ID, existing.Status
 	} else {
 		newID, msg, err := d.AddShipmentDiscovered("aliexpress",
-			parcel.TrackingNumber, o.OrderRef, parcel.ETA)
+			parcel.TrackingNumber, orderRef, parcel.ETA, profileID)
 		if err != nil {
 			slog.Warn("aliexpress: create failed", "tn", parcel.TrackingNumber, "err", err)
 			stats.Errors++
@@ -232,7 +273,7 @@ func (s *aliExpressSweeper) applyParcel(o db.Order,
 				_ = d.UpdateItemSummary(sid, parcel.Item)
 			}
 			slog.Info("aliexpress: tracking new parcel", "tn", parcel.TrackingNumber,
-				"order", o.OrderRef, "status", res.Status, "detail", res.Detail)
+				"order", orderRef, "status", res.Status, "detail", res.Detail)
 		}
 	}
 	changed, err := d.ApplyTracking(sid, res, curStatus)
@@ -246,10 +287,10 @@ func (s *aliExpressSweeper) applyParcel(o db.Order,
 	}
 	// A re-issued tracking number leaves the order's older rows unreachable
 	// by any sweep; retire them here so the board never shows stale aliases.
-	if n, err := d.ArchiveSuperseded(o.OrderRef, parcel.TrackingNumber); err != nil {
-		slog.Warn("aliexpress: supersede sweep failed", "order", o.OrderRef, "err", err)
+	if n, err := d.ArchiveSuperseded(orderRef, parcel.TrackingNumber); err != nil {
+		slog.Warn("aliexpress: supersede sweep failed", "order", orderRef, "err", err)
 	} else if n > 0 {
-		slog.Info("aliexpress: archived superseded rows", "order", o.OrderRef,
+		slog.Info("aliexpress: archived superseded rows", "order", orderRef,
 			"kept", parcel.TrackingNumber, "archived", n)
 	}
 }

@@ -51,7 +51,7 @@ func Reconcile(d *db.DB) (Report, error) {
 	if err != nil {
 		return report, fmt.Errorf("list orders: %w", err)
 	}
-	shipments, err := d.ListShipments()
+	shipments, err := d.ListShipments(0)
 	if err != nil {
 		return report, fmt.Errorf("list shipments: %w", err)
 	}

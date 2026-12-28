@@ -73,9 +73,18 @@ func amazonTabProfile() carrierProfile {
 func (p *amazonProvider) Name() string { return "amazon" }
 
 func (p *amazonProvider) Fetch(numbers []string) (map[string]TrackingResult, error) {
+	return p.FetchInBrowser(numbers, "", 0)
+}
+
+// FetchInBrowser walks this profile's Amazon orders through its own browser
+// (browser "" = the global BRAVE_CDP_URL); parcels discovered during a walk
+// are attributed to profileID — the member whose account revealed them.
+func (p *amazonProvider) FetchInBrowser(numbers []string, browser string, profileID int64) (map[string]TrackingResult, error) {
 	out := map[string]TrackingResult{}
-	if !p.tab.available() {
-		slog.Info("cdp browser: none reachable — amazon skipped this cycle")
+	u := p.tab.resolve(browser)
+	if !p.tab.available(u) {
+		slog.Info("cdp browser: none reachable — amazon skipped this cycle",
+			"url", u)
 		return out, nil
 	}
 	// Group the batch by order number: one walk of an order's tracker pages
@@ -103,7 +112,7 @@ func (p *amazonProvider) Fetch(numbers []string) (map[string]TrackingResult, err
 	}
 	for _, orderID := range orderIDs {
 		wanted := byOrder[orderID]
-		walk, err := p.walkOrder(orderID, wanted)
+		walk, err := p.walkOrder(orderID, wanted, u)
 		if err != nil {
 			slog.Warn("amazon track failed", "order", orderID, "err", err)
 			continue
@@ -121,7 +130,7 @@ func (p *amazonProvider) Fetch(numbers []string) (map[string]TrackingResult, err
 				out[tba] = *walk.fallback
 			}
 		}
-		p.discover(orderID, walk)
+		p.discover(orderID, walk, profileID)
 		time.Sleep(3 * time.Second) // be polite between orders
 	}
 	return out, nil
@@ -177,13 +186,13 @@ type parcelWalk struct {
 // walkOrder opens the order's order-details page, lists its parcel trackers
 // and reads every one of them. The order's trackers answer for the whole
 // batch — anything they reveal beyond it is for discover to add.
-func (p *amazonProvider) walkOrder(orderID string, wanted []string) (parcelWalk, error) {
+func (p *amazonProvider) walkOrder(orderID string, wanted []string, u string) (parcelWalk, error) {
 	walk := parcelWalk{
 		byTBA:     map[string]TrackingResult{},
 		mentioned: map[string]TrackingResult{},
 	}
 	ctx := context.Background()
-	tab, err := p.tab.getTab(ctx)
+	tab, err := p.tab.getTab(ctx, u)
 	if err != nil {
 		return walk, err
 	}
@@ -259,7 +268,7 @@ func (p *amazonProvider) walkOrder(orderID string, wanted []string) (parcelWalk,
 // order_ref (so the next pass can walk it) and the parsed result is applied
 // immediately. The PlausibleTN check is the same hallucination guard the mail
 // pipeline uses — the page text is the source, but the shape must still fit.
-func (p *amazonProvider) discover(orderID string, walk parcelWalk) {
+func (p *amazonProvider) discover(orderID string, walk parcelWalk, profileID int64) {
 	if p.d == nil {
 		return
 	}
@@ -277,7 +286,7 @@ func (p *amazonProvider) discover(orderID string, walk parcelWalk) {
 			Carrier:        "amazon",
 			TrackingNumber: tba,
 		})
-		sid, msg, err := p.d.AddShipmentDiscovered("amazon", tba, orderID, res.ETA)
+		sid, msg, err := p.d.AddShipmentDiscovered("amazon", tba, orderID, res.ETA, profileID)
 		if err != nil {
 			slog.Warn("amazon: discovered parcel insert failed", "tn", tba, "err", err)
 			continue

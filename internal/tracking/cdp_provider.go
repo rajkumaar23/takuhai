@@ -49,16 +49,37 @@ type carrierProfile struct {
 // cdpProvider tracks carriers through the user's trusted browser over CDP.
 type cdpProvider struct {
 	cfg     *config.Config
-	cdpURL  string
+	cdpURL  string // the global default endpoint (BRAVE_CDP_URL)
 	profile carrierProfile
 	d       *db.DB // optional; persists the tracker tab id across restarts
 
-	// trackerTabID is our persistent tab, reused across fetches. Creating a
-	// tab activates the browser window (steals focus); navigating an existing
-	// background tab does not — so we create at most one tab per browser
-	// lifetime instead of one per fetch. The id is also stored in the DB so a
-	// restart reuses the same tab rather than opening a new one.
-	trackerTabID string
+	// tabIDs holds one persistent tracker tab per CDP endpoint, reused
+	// across fetches. Creating a tab activates the browser window (steals
+	// focus); navigating an existing background tab does not — so we create
+	// at most one tab per browser lifetime instead of one per fetch. The ids
+	// are also stored in the DB (keyed by tabKey) so a restart reuses the
+	// same tabs rather than opening new ones. Household profiles may each
+	// point at their own browser, hence the per-endpoint map.
+	tabIDs map[string]string
+}
+
+// resolve maps a per-candidate browser selector to a concrete CDP endpoint:
+// the profile's own URL when set, the global default otherwise.
+func (p *cdpProvider) resolve(sel string) string {
+	if u := strings.TrimRight(strings.TrimSpace(sel), "/"); u != "" {
+		return u
+	}
+	return p.cdpURL
+}
+
+// tabKey is the tab-persistence key for one endpoint: the default endpoint
+// keeps the bare carrier name (compatible with rows written before
+// per-profile browsers existed); other endpoints get their own entry.
+func (p *cdpProvider) tabKey(u string) string {
+	if u == p.cdpURL {
+		return p.profile.name
+	}
+	return p.profile.name + "|" + u
 }
 
 // newCDPProvider builds a browser provider for one carrier's profile. d may be
@@ -69,20 +90,29 @@ func newCDPProvider(cfg *config.Config, profile carrierProfile, d *db.DB) *cdpPr
 		cdpURL:  strings.TrimRight(cfg.BraveCDPURL, "/"),
 		profile: profile,
 		d:       d,
+		tabIDs:  map[string]string{},
 	}
 }
 
 func (p *cdpProvider) Name() string { return p.profile.name }
 
 func (p *cdpProvider) Fetch(numbers []string) (map[string]TrackingResult, error) {
+	return p.FetchInBrowser(numbers, "", 0)
+}
+
+// FetchInBrowser tracks through a specific browser endpoint ("" = the global
+// BRAVE_CDP_URL). profileID is unused here; the amazon provider uses it to
+// attribute discovered parcels to the profile whose browser revealed them.
+func (p *cdpProvider) FetchInBrowser(numbers []string, browser string, _ int64) (map[string]TrackingResult, error) {
 	out := map[string]TrackingResult{}
-	if !p.available() {
+	u := p.resolve(browser)
+	if !p.available(u) {
 		slog.Info("cdp browser: none reachable — carrier skipped this cycle",
-			"carrier", p.profile.name, "url", p.cdpURL)
+			"carrier", p.profile.name, "url", u)
 		return out, nil
 	}
 	for _, n := range filterNums(numbers, 0) {
-		res, err := p.fetchOne(n)
+		res, err := p.fetchOne(n, u)
 		if err != nil {
 			slog.Warn("cdp track failed", "carrier", p.profile.name, "tn", n, "err", err)
 			continue
@@ -93,10 +123,10 @@ func (p *cdpProvider) Fetch(numbers []string) (map[string]TrackingResult, error)
 	return out, nil
 }
 
-func (p *cdpProvider) available() bool {
+func (p *cdpProvider) available(u string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
-	raw, err := cdp.HTTPJSON(ctx, p.cdpURL+"/json/version", "GET")
+	raw, err := cdp.HTTPJSON(ctx, u+"/json/version", "GET")
 	if err != nil {
 		return false
 	}
@@ -109,18 +139,18 @@ func (p *cdpProvider) available() bool {
 
 // newTab creates our own tab (never touching the user's): PUT /json/new,
 // falling back to Target.createTarget over the browser endpoint.
-func (p *cdpProvider) newTab() map[string]any {
+func (p *cdpProvider) newTab(u string) map[string]any {
 	ctx := context.Background()
 	cctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	if raw, err := cdp.HTTPJSON(cctx,
-		p.cdpURL+"/json/new?url="+url.QueryEscape("about:blank"), "PUT"); err == nil {
+		u+"/json/new?url="+url.QueryEscape("about:blank"), "PUT"); err == nil {
 		var tab map[string]any
 		if json.Unmarshal(raw, &tab) == nil && mStr(tab, "webSocketDebuggerUrl") != "" {
 			return tab
 		}
 	}
-	verRaw, err := cdp.HTTPJSON(ctx, p.cdpURL+"/json/version", "GET")
+	verRaw, err := cdp.HTTPJSON(ctx, u+"/json/version", "GET")
 	if err != nil {
 		return nil
 	}
@@ -149,7 +179,7 @@ func (p *cdpProvider) newTab() map[string]any {
 	}
 	lctx, lcancel := context.WithTimeout(ctx, 8*time.Second)
 	defer lcancel()
-	listRaw, err := cdp.HTTPJSON(lctx, p.cdpURL+"/json/list", "GET")
+	listRaw, err := cdp.HTTPJSON(lctx, u+"/json/list", "GET")
 	if err != nil {
 		return nil
 	}
@@ -170,31 +200,32 @@ func (p *cdpProvider) newTab() map[string]any {
 // focus: a created tab activates the window, a navigated existing tab does not.
 // Lookup order: in-memory id → id persisted in the DB (survives app restarts)
 // → adopt an already-open tracking tab → create a new tab and persist its id.
-func (p *cdpProvider) getTab(ctx context.Context) (map[string]any, error) {
+func (p *cdpProvider) getTab(ctx context.Context, u string) (map[string]any, error) {
+	key := p.tabKey(u)
 	// 1. In-memory id from an earlier fetch in this process.
-	if p.trackerTabID != "" {
-		if tab := p.findTab(ctx, p.trackerTabID); tab != nil {
+	if id := p.tabIDs[key]; id != "" {
+		if tab := p.findTab(ctx, u, id); tab != nil {
 			return tab, nil
 		}
-		p.trackerTabID = "" // stale id — fall through
+		delete(p.tabIDs, key) // stale id — fall through
 	}
 	// 2. Id persisted in the DB: an app restart reuses the same browser tab
 	//    instead of opening (and focus-stealing) a fresh one.
 	if p.d != nil {
-		if stored, err := p.d.GetTrackingTabID(p.profile.name); err == nil && stored != "" {
-			if tab := p.findTab(ctx, stored); tab != nil {
-				p.trackerTabID = stored
+		if stored, err := p.d.GetTrackingTabID(key); err == nil && stored != "" {
+			if tab := p.findTab(ctx, u, stored); tab != nil {
+				p.tabIDs[key] = stored
 				return tab, nil
 			}
 		}
 	}
 	// 3. No stored id, but a tracking tab from a previous version may still be
 	//    open — adopt it rather than opening (and focus-stealing) a new one.
-	if tab := p.findTabByURL(ctx); tab != nil {
+	if tab := p.findTabByURL(ctx, u); tab != nil {
 		id := mStr(tab, "id")
-		p.trackerTabID = id
+		p.tabIDs[key] = id
 		if p.d != nil && id != "" {
-			if err := p.d.SetTrackingTabID(p.profile.name, id); err != nil {
+			if err := p.d.SetTrackingTabID(key, id); err != nil {
 				slog.Warn("cdp: could not persist tracker tab id",
 					"carrier", p.profile.name, "err", err)
 			}
@@ -202,14 +233,14 @@ func (p *cdpProvider) getTab(ctx context.Context) (map[string]any, error) {
 		return tab, nil
 	}
 	// 4. Nothing usable — create one and remember its id for next time.
-	tab := p.newTab()
+	tab := p.newTab(u)
 	if tab == nil || mStr(tab, "webSocketDebuggerUrl") == "" {
 		return nil, errors.New("could not create a browser tab")
 	}
 	id := mStr(tab, "id")
-	p.trackerTabID = id
+	p.tabIDs[key] = id
 	if p.d != nil && id != "" {
-		if err := p.d.SetTrackingTabID(p.profile.name, id); err != nil {
+		if err := p.d.SetTrackingTabID(key, id); err != nil {
 			slog.Warn("cdp: could not persist tracker tab id",
 				"carrier", p.profile.name, "err", err)
 		}
@@ -220,13 +251,13 @@ func (p *cdpProvider) getTab(ctx context.Context) (map[string]any, error) {
 // findTabByURL returns the first open page tab whose URL matches this carrier's
 // tracking pages, so a leftover tracking tab can be adopted instead of opening
 // a new (focus-stealing) one. nil when none matches.
-func (p *cdpProvider) findTabByURL(ctx context.Context) map[string]any {
+func (p *cdpProvider) findTabByURL(ctx context.Context, u string) map[string]any {
 	if p.profile.tabURLBase == "" {
 		return nil
 	}
 	cctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	raw, err := cdp.HTTPJSON(cctx, p.cdpURL+"/json/list", "GET")
+	raw, err := cdp.HTTPJSON(cctx, u+"/json/list", "GET")
 	if err != nil {
 		return nil
 	}
@@ -259,10 +290,10 @@ func matchTabByURL(tabs []map[string]any, tabType, base string) map[string]any {
 }
 
 // findTab looks a target up in the browser's current target list.
-func (p *cdpProvider) findTab(ctx context.Context, id string) map[string]any {
+func (p *cdpProvider) findTab(ctx context.Context, u, id string) map[string]any {
 	cctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	raw, err := cdp.HTTPJSON(cctx, p.cdpURL+"/json/list", "GET")
+	raw, err := cdp.HTTPJSON(cctx, u+"/json/list", "GET")
 	if err != nil {
 		return nil
 	}
@@ -278,14 +309,14 @@ func (p *cdpProvider) findTab(ctx context.Context, id string) map[string]any {
 	return nil
 }
 
-func (p *cdpProvider) fetchOne(tn string) (TrackingResult, error) {
+func (p *cdpProvider) fetchOne(tn, u string) (TrackingResult, error) {
 	trackURL := p.profile.trackURL(tn)
 	ctx := context.Background()
 
 	// Reuse the persistent tab (see getTab): it is created once per browser
 	// lifetime and never closed here, so repeated tracking passes don't keep
 	// activating (focus-stealing) the browser window.
-	tab, err := p.getTab(ctx)
+	tab, err := p.getTab(ctx, u)
 	if err != nil {
 		return TrackingResult{}, err
 	}

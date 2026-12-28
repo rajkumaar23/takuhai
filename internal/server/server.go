@@ -6,6 +6,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -39,6 +40,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/health", s.health)
 	mux.HandleFunc("GET /api/shipments", s.listShipments)
 	mux.HandleFunc("POST /api/shipments", s.addShipment)
+	mux.HandleFunc("POST /api/shipments/{id}/move", s.moveShipment)
+	mux.HandleFunc("GET /api/profiles", s.listProfiles)
+	mux.HandleFunc("POST /api/profiles", s.createProfile)
+	mux.HandleFunc("POST /api/profiles/{id}/rename", s.renameProfile)
+	mux.HandleFunc("POST /api/profiles/{id}/delete", s.deleteProfile)
+	mux.HandleFunc("POST /api/profiles/{id}/browser", s.setProfileBrowser)
 	mux.HandleFunc("GET /api/status", s.status)
 	mux.HandleFunc("GET /api/shipments/{id}/events", s.getEvents)
 	mux.HandleFunc("POST /api/shipments/{id}/events", s.addEvents)
@@ -105,7 +112,16 @@ type syncOut struct {
 }
 
 func (s *Server) listShipments(w http.ResponseWriter, r *http.Request) {
-	shipments, err := s.db.ListShipments()
+	var profile int64
+	if p := r.URL.Query().Get("profile"); p != "" {
+		n, err := strconv.ParseInt(p, 10, 64)
+		if err != nil || n < 0 {
+			writeErr(w, 400, "invalid profile")
+			return
+		}
+		profile = n
+	}
+	shipments, err := s.db.ListShipments(profile)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -247,6 +263,7 @@ func (s *Server) addShipment(w http.ResponseWriter, r *http.Request) {
 		OrderRef       string `json:"order_ref"`
 		ItemSummary    string `json:"item_summary"`
 		ETA            string `json:"eta"`
+		ProfileID      int64  `json:"profile_id"`
 	}
 	if len(strings.TrimSpace(string(body))) > 0 {
 		if err := json.Unmarshal(body, &data); err != nil {
@@ -260,7 +277,7 @@ func (s *Server) addShipment(w http.ResponseWriter, r *http.Request) {
 	}
 	sid, errMsg, err := s.db.AddShipmentManual(carrier, data.TrackingNumber,
 		strings.TrimSpace(data.OrderRef), strings.TrimSpace(data.ItemSummary),
-		strings.TrimSpace(data.ETA))
+		strings.TrimSpace(data.ETA), data.ProfileID)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -428,6 +445,178 @@ func (s *Server) updateItem(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.db.UpdateItemSummary(id, data.ItemSummary); err != nil {
 		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// moveShipment reassigns a shipment to another profile.
+func (s *Server) moveShipment(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	body, ok := readBody(w, r)
+	if !ok {
+		return
+	}
+	var data struct {
+		ProfileID int64 `json:"profile_id"`
+	}
+	if err := json.Unmarshal(body, &data); err != nil {
+		writeErr(w, 400, "invalid JSON")
+		return
+	}
+	if data.ProfileID <= 0 {
+		writeErr(w, 400, "profile_id required")
+		return
+	}
+	found, err := s.db.MoveShipment(id, data.ProfileID)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if !found {
+		writeErr(w, 404, "shipment or profile not found")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (s *Server) listProfiles(w http.ResponseWriter, r *http.Request) {
+	profiles, err := s.db.ListProfiles()
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if profiles == nil {
+		profiles = []db.Profile{}
+	}
+	writeJSON(w, 200, map[string]any{"profiles": profiles})
+}
+
+func (s *Server) createProfile(w http.ResponseWriter, r *http.Request) {
+	body, ok := readBody(w, r)
+	if !ok {
+		return
+	}
+	var data struct {
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(body, &data); err != nil {
+		writeErr(w, 400, "invalid JSON")
+		return
+	}
+	id, errMsg, err := s.db.CreateProfile(data.Name)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if errMsg != "" {
+		writeJSON(w, 409, map[string]any{"ok": false, "error": errMsg})
+		return
+	}
+	writeJSON(w, 201, map[string]any{"ok": true, "profile_id": id})
+}
+
+// profileNameBody parses the {"name": ...} body shared by rename.
+func profileNameBody(w http.ResponseWriter, r *http.Request) (string, bool) {
+	body, ok := readBody(w, r)
+	if !ok {
+		return "", false
+	}
+	var data struct {
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(body, &data); err != nil {
+		writeErr(w, 400, "invalid JSON")
+		return "", false
+	}
+	return data.Name, true
+}
+
+func (s *Server) renameProfile(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	name, ok := profileNameBody(w, r)
+	if !ok {
+		return
+	}
+	_, errMsg, err := s.db.RenameProfile(id, name)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if errMsg != "" {
+		status := 409 // validation/duplicate message
+		if errMsg == "Profile not found." {
+			status = 404
+		}
+		writeJSON(w, status, map[string]any{"ok": false, "error": errMsg})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (s *Server) deleteProfile(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	found, errMsg, err := s.db.DeleteProfile(id)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if errMsg != "" {
+		status := 409
+		if !found && errMsg == "Profile not found." {
+			status = 404
+		}
+		writeJSON(w, status, map[string]any{"ok": false, "error": errMsg})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// setProfileBrowser points a household profile at its own CDP-enabled
+// browser (its member's signed-in Amazon/AliExpress session); an empty
+// cdp_url falls back to the global BRAVE_CDP_URL. The endpoint is stored as
+// runtime data — it never enters git.
+func (s *Server) setProfileBrowser(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	body, ok := readBody(w, r)
+	if !ok {
+		return
+	}
+	var data struct {
+		CDPURL string `json:"cdp_url"`
+	}
+	if err := json.Unmarshal(body, &data); err != nil {
+		writeErr(w, 400, "Invalid JSON body.")
+		return
+	}
+	u := strings.TrimSpace(data.CDPURL)
+	if u != "" {
+		parsed, err := url.Parse(u)
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") ||
+			parsed.Host == "" || len(u) > 200 {
+			writeErr(w, 400, "Browser URL must be http(s)://host:port.")
+			return
+		}
+	}
+	found, err := s.db.SetProfileBrowser(id, u)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if !found {
+		writeErr(w, 404, "Profile not found.")
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})

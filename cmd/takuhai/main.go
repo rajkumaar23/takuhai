@@ -343,7 +343,7 @@ func status(cfg *config.Config) {
 			deref(state.LastSyncDate), deref(state.LastPollAt), deref(state.LastPollError),
 			state.EmailsScanned, state.ShipmentsFound)
 	}
-	shipments, _ := d.ListShipments()
+	shipments, _ := d.ListShipments(0)
 	counts := map[string]int{}
 	for _, s := range shipments {
 		counts[s.Status]++

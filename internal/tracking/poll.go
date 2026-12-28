@@ -42,6 +42,17 @@ func PollTracking(d *db.DB, cfg *config.Config, providers map[string]Provider) P
 		slog.Warn("tracking candidates query failed", "err", err)
 		return stats
 	}
+	// Household profiles may each point at their own CDP browser (their own
+	// signed-in Amazon/AliExpress session); map profile -> endpoint so the
+	// pass can route each shipment through its owner's browser.
+	browsers := map[int64]string{}
+	if ps, err := d.ListProfiles(); err == nil {
+		for _, p := range ps {
+			if p.CDPURL != nil && *p.CDPURL != "" {
+				browsers[p.ID] = *p.CDPURL
+			}
+		}
+	}
 	byCarrier := map[string][]db.TrackingCandidate{}
 	for _, r := range rows {
 		byCarrier[r.Carrier] = append(byCarrier[r.Carrier], r)
@@ -51,14 +62,10 @@ func PollTracking(d *db.DB, cfg *config.Config, providers map[string]Provider) P
 		if len(items) == 0 {
 			continue
 		}
-		tns := make([]string, 0, len(items))
-		for _, it := range items {
-			tns = append(tns, it.TrackingNumber)
-		}
-		results, err := prov.Fetch(tns)
-		if err != nil {
+		results, failed := fetchByProfile(prov, items, browsers)
+		if failed {
 			stats.Errors++
-			slog.Warn("tracking provider failed", "carrier", carrier, "err", err)
+			slog.Warn("tracking provider failed", "carrier", carrier)
 			continue
 		}
 		for _, item := range items {
@@ -79,6 +86,51 @@ func PollTracking(d *db.DB, cfg *config.Config, providers map[string]Provider) P
 		}
 	}
 	return stats
+}
+
+// fetchByProfile runs one carrier's batch. API providers get one batch as
+// before; browser providers are split per household profile so each member's
+// shipments are tracked from their own signed-in browser (their profiles'
+// cdp_url; "" falls back to the global endpoint). Returns the merged results
+// and whether every batch errored (a partial success still applies).
+func fetchByProfile(prov Provider, items []db.TrackingCandidate,
+	browsers map[int64]string) (map[string]TrackingResult, bool) {
+	results := map[string]TrackingResult{}
+	bp, browserAware := prov.(BrowserProvider)
+	if !browserAware {
+		tns := make([]string, 0, len(items))
+		for _, it := range items {
+			tns = append(tns, it.TrackingNumber)
+		}
+		r, err := prov.Fetch(tns)
+		if err != nil {
+			slog.Warn("tracking provider batch failed", "provider", prov.Name(), "err", err)
+			return nil, true
+		}
+		return r, false
+	}
+	var order []int64
+	byProfile := map[int64][]string{}
+	for _, it := range items {
+		if _, seen := byProfile[it.ProfileID]; !seen {
+			order = append(order, it.ProfileID)
+		}
+		byProfile[it.ProfileID] = append(byProfile[it.ProfileID], it.TrackingNumber)
+	}
+	okBatches := 0
+	for _, pid := range order {
+		r, err := bp.FetchInBrowser(byProfile[pid], browsers[pid], pid)
+		if err != nil {
+			slog.Warn("tracking browser batch failed", "provider", prov.Name(),
+				"profile", pid, "err", err)
+			continue
+		}
+		okBatches++
+		for tn, res := range r {
+			results[tn] = res
+		}
+	}
+	return results, okBatches == 0
 }
 
 // refineStatus decides a shipment's current ladder status and ETA. The

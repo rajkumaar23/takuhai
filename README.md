@@ -130,7 +130,9 @@ tracked from *their* signed-in session — and parcels discovered during a
 walk are attributed to that profile. The AliExpress sweep walks mail-fed
 orders from the default browser and manually-added AliExpress rows (parcels
 from a member's own account, whose orders never reach the tracked mailbox)
-from that owner's browser. Persistent tracker tabs are keyed per
+from that owner's browser. A parcel whose card is archived (delivered and
+retired) is skipped, and the page's own delivered reading closes the order so
+finished parcels drop out of the sweep. Persistent tracker tabs are keyed per
 (carrier, endpoint), so the focus-steal protection holds for every browser
 in the household independently. Browser endpoints are runtime data (SQLite)
 and never enter git.

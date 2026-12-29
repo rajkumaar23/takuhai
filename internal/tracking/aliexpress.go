@@ -260,9 +260,27 @@ func (s *aliExpressSweeper) applyParcel(orderRef string,
 			return
 		}
 		if msg != "" { // duplicate guard tripped (race) — re-lookup
-			ex2, _ := d.ShipmentByTracking("aliexpress", parcel.TrackingNumber)
-			if ex2 == nil {
+			ex2, err := d.ShipmentByTracking("aliexpress", parcel.TrackingNumber)
+			if err != nil {
+				slog.Warn("aliexpress: re-lookup failed",
+					"tn", parcel.TrackingNumber, "err", err)
 				stats.Errors++
+				return
+			}
+			if ex2 == nil {
+				// The guard matched a row the lookup hides: an archived
+				// (completed) card. Do not resurrect it. When the page
+				// itself reads delivered, close the order too so the
+				// sweep stops walking a finished parcel every cycle.
+				slog.Info("aliexpress: parcel card archived — skipping",
+					"tn", parcel.TrackingNumber, "order", orderRef,
+					"status", res.Status)
+				if res.Status == "delivered" {
+					if err := d.MarkOrderDelivered(orderRef); err != nil {
+						slog.Warn("aliexpress: order close failed",
+							"order", orderRef, "err", err)
+					}
+				}
 				return
 			}
 			sid, curStatus = ex2.ID, ex2.Status

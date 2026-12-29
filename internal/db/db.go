@@ -1651,6 +1651,22 @@ func (d *DB) UpsertOrder(f OrderFact) (int64, bool, error) {
 	return existing.ID, false, nil
 }
 
+// MarkOrderDelivered closes an order from a trusted tracking page when its
+// parcel is confirmed delivered but no delivery mail ever moved the order.
+// Forward-only: terminal/canceled orders are never rewritten.
+func (d *DB) MarkOrderDelivered(orderRef string) error {
+	if orderRef == "" {
+		return nil
+	}
+	_, err := d.sql.Exec(`UPDATE orders SET status = 'delivered'
+	    WHERE order_ref = ? AND status NOT IN
+	      ('delivered','cancelled','canceled','refunded','returned')`, orderRef)
+	if err != nil {
+		return fmt.Errorf("mark order delivered: %w", err)
+	}
+	return nil
+}
+
 // CountOrders returns the number of stored orders.
 func (d *DB) CountOrders() (int, error) {
 	var n int

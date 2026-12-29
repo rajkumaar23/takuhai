@@ -383,6 +383,10 @@ var (
 	// date ("by 9:00pm") — new (Dec 2026) USPS ETA widget.
 	uspsEtaDayFirstRe = regexp.MustCompile(`(?i)\b(\d{1,2})\s+(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{4})\b`)
 	uspsEtaTimeRe     = regexp.MustCompile(`(?i)^\s*(?:by|at)\s+\d{1,2}:\d{2}\s*[ap]\.?\s*m\.?`)
+	// Terminal-delivered pages carry no "Expected Delivery" text at all,
+	// only the summary sentence: "Your item was delivered to a parcel
+	// locker at 11:14 am on December 1, 2026 in SEATTLE, WA 98121."
+	uspsDeliveredRe = regexp.MustCompile(`(?i)Your item was delivered\b[^.]{0,200}`)
 )
 
 // ParseUSPSSummary parses the rendered USPS summary page.
@@ -410,6 +414,12 @@ func ParseUSPSSummary(text string) (pageSummary, bool) {
 	// single-line regexes above can never match. Collapse whitespace and
 	// slice the block out positionally instead.
 	flat := strings.Join(strings.Fields(text), " ")
+	// Terminal-delivered shape (no "Expected Delivery" anywhere): accept
+	// the summary sentence itself so delivered cards converge instead of
+	// failing every pass.
+	if m := uspsDeliveredRe.FindString(flat); m != "" {
+		return pageSummary{StatusText: "Delivered", Detail: strings.TrimSpace(m)}, true
+	}
 	i := strings.Index(strings.ToLower(flat), "expected delivery ")
 	if i < 0 {
 		return pageSummary{}, false

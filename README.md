@@ -40,7 +40,7 @@ Takuhai (宅配 — Japanese for "home delivery") watches your shipments and kee
 |---|---|---|
 | FedEx | ✅ via browser (CDP) | data API is Akamai profile-trust gated — needs a real browser session |
 | UPS    | ✅ via browser (CDP) | scan history revealed via "Show Details" |
-| USPS   | ✅ via browser (CDP) | scan history revealed via "See All Tracking History" |
+| USPS   | ✅ via browser (CDP) | scan history revealed via "See All Tracking History"; terminal-delivered pages (incl. parcel locker) parsed directly |
 | Amazon | ✅ via signed-in browser | per-package progress-tracker is login-only — the provider walks order-details → "Track package" links; there is no public TN page. Scan history reads the hidden "See all updates" modal (DOM-only — innerText excludes it) |
 | OnTrac | ✅ via public JSON API | keyless — a plain HTTP GET; no browser or credentials needed |
 

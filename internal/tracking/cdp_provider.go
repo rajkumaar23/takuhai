@@ -332,6 +332,7 @@ func (p *cdpProvider) fetchOne(tn, u string) (TrackingResult, error) {
 
 	var summary pageSummary
 	var summaryOK bool
+	sawRendered := false
 	for i := 0; i < 12; i++ { // up to ~36s for the SPA to render
 		time.Sleep(3 * time.Second)
 		ectx, ec := context.WithTimeout(ctx, 10*time.Second)
@@ -342,6 +343,7 @@ func (p *cdpProvider) fetchOne(tn, u string) (TrackingResult, error) {
 			return TrackingResult{}, fmt.Errorf("%s: page reports not-found/error", p.profile.name)
 		}
 		if p.profile.rendered(txt) {
+			sawRendered = true
 			summary, summaryOK = p.profile.summary(txt)
 			if summaryOK {
 				break
@@ -349,6 +351,9 @@ func (p *cdpProvider) fetchOne(tn, u string) (TrackingResult, error) {
 		}
 	}
 	if !summaryOK {
+		if sawRendered {
+			return TrackingResult{}, fmt.Errorf("%s: page rendered but summary unparseable", p.profile.name)
+		}
 		return TrackingResult{}, fmt.Errorf("%s: summary did not render", p.profile.name)
 	}
 

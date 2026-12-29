@@ -46,6 +46,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/profiles/{id}/rename", s.renameProfile)
 	mux.HandleFunc("POST /api/profiles/{id}/delete", s.deleteProfile)
 	mux.HandleFunc("POST /api/profiles/{id}/browser", s.setProfileBrowser)
+	mux.HandleFunc("POST /api/profiles/{id}/imap", s.setProfileIMAP)
 	mux.HandleFunc("GET /api/status", s.status)
 	mux.HandleFunc("GET /api/shipments/{id}/events", s.getEvents)
 	mux.HandleFunc("POST /api/shipments/{id}/events", s.addEvents)
@@ -611,6 +612,68 @@ func (s *Server) setProfileBrowser(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	found, err := s.db.SetProfileBrowser(id, u)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if !found {
+		writeErr(w, 404, "Profile not found.")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// setProfileIMAP stores a household profile's own mailbox credentials so
+// its member's shipping emails are ingested and attributed to that
+// profile; blanks all three to remove the mailbox. The password is stored
+// as runtime data — write-only, never returned by any endpoint, never in
+// git.
+func (s *Server) setProfileIMAP(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	body, ok := readBody(w, r)
+	if !ok {
+		return
+	}
+	var data struct {
+		Host string `json:"host"`
+		Port int    `json:"port"`
+		User string `json:"user"`
+		Pass string `json:"pass"`
+	}
+	if err := json.Unmarshal(body, &data); err != nil {
+		writeErr(w, 400, "Invalid JSON body.")
+		return
+	}
+	host, user, pass := strings.TrimSpace(data.Host), strings.TrimSpace(data.User), data.Pass
+	if host == "" && user == "" && strings.TrimSpace(pass) == "" {
+		found, err := s.db.SetProfileIMAP(id, "", 0, "", "")
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		if !found {
+			writeErr(w, 404, "Profile not found.")
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "cleared": true})
+		return
+	}
+	if host == "" || user == "" || strings.TrimSpace(pass) == "" {
+		writeErr(w, 400, "Host, email and password are all required.")
+		return
+	}
+	if len(host) > 253 || len(user) > 254 || len(pass) > 512 {
+		writeErr(w, 400, "Mailbox values too long.")
+		return
+	}
+	if data.Port < 0 || data.Port > 65535 {
+		writeErr(w, 400, "Port must be 1-65535.")
+		return
+	}
+	found, err := s.db.SetProfileIMAP(id, host, data.Port, user, pass)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return

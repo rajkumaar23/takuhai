@@ -130,9 +130,9 @@ func serve(cfg *config.Config) {
 		}()
 	}
 
-	if !cfg.IMAPConfigured() {
-		slog.Warn("IMAP not configured (IMAP_HOST/IMAP_USER/IMAP_PASS unset) — " +
-			"UI will serve but no ingestion will happen")
+	if !cfg.IMAPConfigured() && !d.HasProfileMailAccounts() {
+		slog.Warn("IMAP not configured (no env mailbox and no profile " +
+			"mailboxes) — UI will serve but no ingestion will happen")
 	}
 
 	sigCh := make(chan os.Signal, 1)
@@ -187,7 +187,7 @@ func worker(cfg *config.Config, d *db.DB, poller *mailbox.Poller,
 				}
 			}()
 			now := time.Now()
-			if cfg.IMAPConfigured() &&
+			if (cfg.IMAPConfigured() || d.HasProfileMailAccounts()) &&
 				(triggered || now.Sub(lastPoll) >= time.Duration(cfg.PollMinutes)*time.Minute) {
 				stats := poller.PollOnce()
 				lastPoll = time.Now()
@@ -278,7 +278,7 @@ func ingest(cfg *config.Config, args []string) {
 				facts.Carrier, facts.TrackingNumber, facts.Status, facts.ETA)
 			continue
 		}
-		sid, created, err := d.RecordEmail(toDBFact(facts))
+		sid, created, err := d.RecordEmail(toDBFact(facts), 0)
 		if err != nil {
 			fmt.Printf("ERR   %s: %v\n", path, err)
 			continue
@@ -314,12 +314,12 @@ func backfillOrders(cfg *config.Config, args []string) {
 			}
 		}
 	}
-	if !cfg.IMAPConfigured() {
-		fmt.Fprintln(os.Stderr, "backfill-orders: IMAP not configured")
-		os.Exit(2)
-	}
 	d := openDB(cfg)
 	defer d.Close()
+	if !cfg.IMAPConfigured() && !d.HasProfileMailAccounts() {
+		fmt.Fprintln(os.Stderr, "backfill-orders: no mailbox configured (env or profile)")
+		os.Exit(2)
+	}
 	since := time.Now().UTC().AddDate(0, 0, -days)
 	stats := mailbox.New(cfg, d).BackfillOrders(since)
 	if stats.Err != "" {

@@ -98,7 +98,13 @@ type Profile struct {
 	// endpoint instead of the global BRAVE_CDP_URL — so each household
 	// member's parcels are tracked from their own signed-in browser.
 	CDPURL *string `json:"cdp_url"`
-	Active    int    `json:"active"` // non-archived shipments
+	// IMAPHost/IMAPUser, when set, add this profile's own mailbox to the
+	// polling fan-out; parcels discovered there are attributed to this
+	// profile. The password is write-only: stored in the DB, never listed.
+	IMAPHost  *string `json:"imap_host"`
+	IMAPUser  *string `json:"imap_user"`
+	IMAPSet   bool    `json:"imap_configured"`
+	Active    int     `json:"active"` // non-archived shipments
 }
 
 // TrackingEvent is one scan-history row.
@@ -264,7 +270,11 @@ CREATE TABLE IF NOT EXISTS profiles (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL UNIQUE COLLATE NOCASE,
     created_at TEXT NOT NULL,
-    cdp_url TEXT
+    cdp_url TEXT,
+    imap_host TEXT,
+    imap_port INTEGER,
+    imap_user TEXT,
+    imap_pass TEXT
 );
 `
 
@@ -306,6 +316,11 @@ func (d *DB) init() error {
 	}
 	// profiles.cdp_url arrived after v0.15.0 (per-profile browser routing).
 	_, _ = d.sql.Exec("ALTER TABLE profiles ADD COLUMN cdp_url TEXT") // ignore if present
+	// Per-profile mailboxes arrived after v0.15.1 (multi-mailbox ingestion).
+	_, _ = d.sql.Exec("ALTER TABLE profiles ADD COLUMN imap_host TEXT") // ignore if present
+	_, _ = d.sql.Exec("ALTER TABLE profiles ADD COLUMN imap_port INTEGER")
+	_, _ = d.sql.Exec("ALTER TABLE profiles ADD COLUMN imap_user TEXT") // ignore if present
+	_, _ = d.sql.Exec("ALTER TABLE profiles ADD COLUMN imap_pass TEXT") // ignore if present
 	_, _ = d.sql.Exec("CREATE INDEX IF NOT EXISTS idx_shipments_order ON shipments(order_id)")
 	// One-time cleanup: older builds re-inserted scan history every poll
 	// because the UNIQUE(shipment_id, at, description) index treats NULL
@@ -583,7 +598,10 @@ func (d *DB) ShipmentByAlias(trackingNumber string) (*Shipment, error) {
 // RecordEmail upserts a parsed shipping email. Matching: same Message-ID
 // (re-delivered identical email), else same tracking number. Status moves
 // up the ladder only. Returns (shipmentID, created).
-func (d *DB) RecordEmail(f Fact) (int64, bool, error) {
+func (d *DB) RecordEmail(f Fact, profileID int64) (int64, bool, error) {
+	if profileID <= 0 {
+		profileID = 1
+	}
 	now := UTCNowISO()
 	msgID := nullIfEmpty(strings.TrimSpace(f.MessageID))
 	carrier := f.Carrier
@@ -636,10 +654,10 @@ func (d *DB) RecordEmail(f Fact) (int64, bool, error) {
 		res, err := d.sql.Exec(`INSERT INTO shipments
 		   (carrier, carrier_label, tracking_number, status, order_ref,
 		    item_summary, eta, shipped_at, delivered_at, first_seen_at,
-		    last_email_at, last_message_id, email_count)
-		   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,1)`,
+		    last_email_at, last_message_id, email_count, profile_id)
+		   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			carrier, label, tn, st, nullIfEmpty(f.OrderRef), nullIfEmpty(f.ItemSummary),
-			nullIfEmpty(f.ETA), shippedAt, deliveredAt, now, emailDate, msgID)
+			nullIfEmpty(f.ETA), shippedAt, deliveredAt, now, emailDate, msgID, 1, profileID)
 		if err != nil {
 			return 0, false, fmt.Errorf("insert shipment: %w", err)
 		}
@@ -1321,6 +1339,10 @@ func (d *DB) ProfileExists(id int64) bool {
 // ListProfiles returns every profile with its non-archived shipment count.
 func (d *DB) ListProfiles() ([]Profile, error) {
 	rows, err := d.sql.Query(`SELECT p.id, p.name, p.created_at, p.cdp_url,
+	        p.imap_host, p.imap_user,
+	        (p.imap_host IS NOT NULL AND p.imap_host != ''
+	            AND p.imap_user IS NOT NULL AND p.imap_user != ''
+	            AND p.imap_pass IS NOT NULL AND p.imap_pass != ''),
 	        (SELECT COUNT(*) FROM shipments s
 	            WHERE s.profile_id = p.id AND s.status != ?)
 	    FROM profiles p ORDER BY p.id`, archived)
@@ -1331,12 +1353,85 @@ func (d *DB) ListProfiles() ([]Profile, error) {
 	var out []Profile
 	for rows.Next() {
 		var p Profile
-		if err := rows.Scan(&p.ID, &p.Name, &p.CreatedAt, &p.CDPURL, &p.Active); err != nil {
+		if err := rows.Scan(&p.ID, &p.Name, &p.CreatedAt, &p.CDPURL,
+			&p.IMAPHost, &p.IMAPUser, &p.IMAPSet, &p.Active); err != nil {
 			return nil, fmt.Errorf("scan profile: %w", err)
 		}
 		out = append(out, p)
 	}
 	return out, rows.Err()
+}
+
+// MailAccount is a profile's own mailbox for ingestion polling.
+type MailAccount struct {
+	ProfileID int64
+	Host      string
+	Port      int
+	User      string
+	Pass      string
+}
+
+// ProfileMailAccounts returns the mailboxes configured on household
+// profiles (all three of host/user/pass set). The instance-wide env
+// mailbox is NOT included — the caller adds that separately.
+func (d *DB) ProfileMailAccounts() ([]MailAccount, error) {
+	rows, err := d.sql.Query(`SELECT id, imap_host, imap_port, imap_user, imap_pass
+	    FROM profiles
+	    WHERE imap_host IS NOT NULL AND imap_host != ''
+	      AND imap_user IS NOT NULL AND imap_user != ''
+	      AND imap_pass IS NOT NULL AND imap_pass != '' ORDER BY id`)
+	if err != nil {
+		return nil, fmt.Errorf("profile mail accounts: %w", err)
+	}
+	defer rows.Close()
+	var out []MailAccount
+	for rows.Next() {
+		var a MailAccount
+		var port *int
+		if err := rows.Scan(&a.ProfileID, &a.Host, &port, &a.User, &a.Pass); err != nil {
+			return nil, fmt.Errorf("scan mail account: %w", err)
+		}
+		a.Port = 993
+		if port != nil && *port > 0 {
+			a.Port = *port
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// HasProfileMailAccounts reports whether any profile has mailbox creds.
+func (d *DB) HasProfileMailAccounts() bool {
+	var n int
+	if err := d.sql.QueryRow(`SELECT COUNT(*) FROM profiles
+	    WHERE imap_host IS NOT NULL AND imap_host != ''
+	      AND imap_user IS NOT NULL AND imap_user != ''
+	      AND imap_pass IS NOT NULL AND imap_pass != ''`).Scan(&n); err != nil {
+		return false
+	}
+	return n > 0
+}
+
+// SetProfileIMAP stores (or clears, when host is blank) a profile's own
+// mailbox credentials. Empty port defaults to 993.
+func (d *DB) SetProfileIMAP(id int64, host string, port int, user, pass string) (bool, error) {
+	host = strings.TrimSpace(host)
+	user = strings.TrimSpace(user)
+	pass = strings.TrimSpace(pass)
+	if err := d.sql.QueryRow("SELECT 1 FROM profiles WHERE id = ?", id).Scan(new(int)); err != nil {
+		return false, nil // profile not found
+	}
+	if host == "" && user == "" && pass == "" {
+		_, err := d.sql.Exec(`UPDATE profiles SET imap_host = NULL, imap_port = NULL,
+		    imap_user = NULL, imap_pass = NULL WHERE id = ?`, id)
+		return true, err
+	}
+	if port <= 0 || port > 65535 {
+		port = 993
+	}
+	_, err := d.sql.Exec(`UPDATE profiles SET imap_host = ?, imap_port = ?,
+	    imap_user = ?, imap_pass = ? WHERE id = ?`, host, port, user, pass, id)
+	return true, err
 }
 
 // validProfileName normalises and validates a profile display name.

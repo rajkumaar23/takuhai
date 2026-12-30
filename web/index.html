@@ -1185,10 +1185,10 @@ function startProfileMail(pid){
   const form=document.createElement("div");
   form.className="pm-mail";
   form.innerHTML=`<input class="pm-edit" id="pmi-host" value="${escapeHtml(curHost)}" maxlength="253" autocomplete="off" spellcheck="false" placeholder="IMAP host (imap.example.com)">
-    <input class="pm-edit" id="pmi-user" value="${escapeHtml(curUser)}" maxlength="254" autocomplete="off" spellcheck="false" placeholder="Mailbox email">
+    <input class="pm-edit" id="pmi-user" value="${escapeHtml(curUser)}" maxlength="254" autocomplete="off" spellcheck="false" placeholder="Username">
     <div style="display:flex;gap:6px">
       <input class="pm-edit" id="pmi-port" value="${escapeHtml(String(curPort))}" maxlength="5" inputmode="numeric" autocomplete="off" spellcheck="false" placeholder="Port" title="Blank = 993" style="flex:0 0 64px">
-      <input class="pm-edit" id="pmi-box" value="${escapeHtml(curBox)}" maxlength="100" autocomplete="off" spellcheck="false" placeholder="Mailbox folder (INBOX)">
+      <input class="pm-edit" id="pmi-box" value="${escapeHtml(curBox)}" maxlength="100" autocomplete="off" spellcheck="false" placeholder="Folder (blank = INBOX)">
     </div>
     <input class="pm-edit" id="pmi-pw" type="password" maxlength="512" autocomplete="new-password" placeholder="${hasMail?"App password (re-type to update; all blank = remove)":"App password"}">`;
   item.appendChild(form);

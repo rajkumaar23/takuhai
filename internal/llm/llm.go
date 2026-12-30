@@ -48,14 +48,15 @@ func (c *Client) getModel() string {
 }
 
 // New builds a Client. baseURL looks like "http://host:8000/v1".
-func New(baseURL, model, key string) *Client {
+func New(baseURL, model, key string, deadline time.Duration) *Client {
+	if deadline < 10*time.Second {
+		deadline = 180 * time.Second // thinking-model runs on a loaded GPU
+	}
 	return &Client{
-		baseURL: strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+		baseURL: strings.TrimRight(baseURL, "/"),
 		model:   model,
 		key:     key,
-		// 120s: long HTML-heavy mails on a thinking model routinely blow
-		// past 45s; regex fallback for those lost the AI verdict entirely.
-		http:    &http.Client{Timeout: 120 * time.Second},
+		http:    &http.Client{Timeout: deadline},
 	}
 }
 

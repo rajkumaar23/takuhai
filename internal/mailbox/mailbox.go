@@ -58,7 +58,7 @@ type Poller struct {
 func New(cfg *config.Config, d *db.DB) *Poller {
 	p := &Poller{cfg: cfg, db: d, aiDone: map[string]bool{}}
 	if cfg.LLMConfigured() {
-		p.llm = llm.New(cfg.LLMBaseURL, cfg.LLMModel, cfg.LLMKey)
+		p.llm = llm.New(cfg.LLMBaseURL, cfg.LLMModel, cfg.LLMKey, cfg.LLMDeadline)
 	}
 	return p
 }

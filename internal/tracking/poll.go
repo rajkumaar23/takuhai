@@ -35,7 +35,7 @@ func PollTracking(d *db.DB, cfg *config.Config, providers map[string]Provider) P
 	}
 	var llmClient *llm.Client
 	if cfg.LLMConfigured() {
-		llmClient = llm.New(cfg.LLMBaseURL, cfg.LLMModel, cfg.LLMKey)
+		llmClient = llm.New(cfg.LLMBaseURL, cfg.LLMModel, cfg.LLMKey, cfg.LLMDeadline)
 	}
 	rows, err := d.TrackingCandidates(cfg.ArchiveHours)
 	if err != nil {

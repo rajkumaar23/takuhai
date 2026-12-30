@@ -51,7 +51,7 @@ func NewAliExpressSweeper(cfg *config.Config, d *db.DB) *aliExpressSweeper {
 		tab: newCDPProvider(cfg, aliExpressTabProfile(), d),
 	}
 	if cfg.LLMConfigured() {
-		s.lm = llm.New(cfg.LLMBaseURL, cfg.LLMModel, cfg.LLMKey)
+		s.lm = llm.New(cfg.LLMBaseURL, cfg.LLMModel, cfg.LLMKey, cfg.LLMDeadline)
 	}
 	return s
 }

@@ -11,6 +11,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/rajkumaar23/takuhai/internal/secret"
 )
@@ -51,6 +52,10 @@ type Config struct {
 	LLMBaseURL string
 	LLMModel   string
 	LLMKey     string
+	// LLMDeadline caps one chat/completions call. The local inference
+	// server queues behind other users; short clips kill thinking-model
+	// runs and lose the verdict to regex fallback.
+	LLMDeadline time.Duration
 }
 
 // Load reads the configuration from the environment.
@@ -76,6 +81,7 @@ func Load() *Config {
 		LLMBaseURL:        env("TAKUHAI_LLM_BASE_URL", ""),
 		LLMModel:          env("TAKUHAI_LLM_MODEL", ""),
 		LLMKey:            env("TAKUHAI_LLM_KEY", ""),
+		LLMDeadline:       time.Duration(envInt("TAKUHAI_LLM_DEADLINE", 180)) * time.Second,
 	}
 	c.MailKey, c.MailKeyError = parseMailKey()
 	return c

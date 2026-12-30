@@ -48,7 +48,7 @@ func newAmazonProvider(cfg *config.Config, d *db.DB) *amazonProvider {
 		tab:    newCDPProvider(cfg, amazonTabProfile(), d),
 	}
 	if cfg.LLMConfigured() {
-		p.lm = llm.New(cfg.LLMBaseURL, cfg.LLMModel, cfg.LLMKey)
+		p.lm = llm.New(cfg.LLMBaseURL, cfg.LLMModel, cfg.LLMKey, cfg.LLMDeadline)
 	}
 	return p
 }

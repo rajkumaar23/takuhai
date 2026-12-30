@@ -458,7 +458,7 @@
   .profile-menu{position:absolute;top:calc(100% + 10px);left:0;z-index:30;min-width:230px;
     max-width:min(320px,86vw);padding:6px;display:none;flex-direction:column;gap:2px}
   .profile-menu.open{display:flex}
-  .pm-item{display:flex;align-items:center;gap:9px;padding:10px 10px;border-radius:13px;
+  .pm-item{display:flex;align-items:center;flex-wrap:wrap;gap:9px;padding:10px 10px;border-radius:13px;
     cursor:pointer;text-align:left;font-size:14.5px;font-weight:500;letter-spacing:-.01em;
     color:var(--label)}
   .pm-item:hover{background:var(--glass-fill-hi)}
@@ -482,7 +482,7 @@
   .pm-edit{flex:1;font:inherit;font-size:14px;color:var(--label);background:var(--glass-fill);
     border:0.5px solid var(--blue);border-radius:8px;padding:4px 8px;outline:none;min-width:0}
   .pm-edit::placeholder{color:var(--placeholder)}
-.pm-mail{display:flex;flex-direction:column;gap:6px;flex:1;padding:3px 0}
+.pm-mail{display:flex;flex-direction:column;gap:6px;flex:1 1 100%;padding:2px 0 4px 23px}
   .pm-act.on{color:var(--blue);border-color:var(--blue)}
   /* Phones: the pill sits right of centre, so a pill-anchored menu overflows
      the right edge (counts + row actions off-screen). Open it as a fixed
@@ -1172,52 +1172,56 @@ function startProfileBrowser(pid){
 function startProfileMail(pid){
   const item=document.querySelector(`#profilemenu .pm-item[data-pid="${pid}"]`);
   if(!item) return;
-  const nameEl=item.querySelector(".pm-name");
+  const stale=item.querySelector(".pm-mail"); if(stale) stale.remove();
   const p=profileById(pid);
   const curHost=p&&p.imap_host?p.imap_host:"";
   const curUser=p&&p.imap_user?p.imap_user:"";
   const curPort=p&&p.imap_port?p.imap_port:"";
   const curBox=p&&p.imap_mailbox?p.imap_mailbox:"";
   const hasMail=!!(p&&(p.imap_configured||p.imap_host));
-  nameEl.innerHTML=`<div class="pm-mail">
-    <input class="pm-edit" id="pmi-host" value="${escapeHtml(curHost)}" maxlength="253" autocomplete="off" spellcheck="false" placeholder="IMAP host (imap.example.com)">
+  // The form is its own WRAPPED LINE inside the row (.pm-item wraps), not
+  // content inside .pm-name — that keeps the member name, count and action
+  // icons on the name line and gives the inputs the menu's full width.
+  const form=document.createElement("div");
+  form.className="pm-mail";
+  form.innerHTML=`<input class="pm-edit" id="pmi-host" value="${escapeHtml(curHost)}" maxlength="253" autocomplete="off" spellcheck="false" placeholder="IMAP host (imap.example.com)">
     <input class="pm-edit" id="pmi-user" value="${escapeHtml(curUser)}" maxlength="254" autocomplete="off" spellcheck="false" placeholder="Mailbox email">
     <div style="display:flex;gap:6px">
-      <input class="pm-edit" id="pmi-port" value="${escapeHtml(String(curPort))}" maxlength="5" inputmode="numeric" autocomplete="off" spellcheck="false" placeholder="Port (993)" style="flex:0 0 84px">
-      <input class="pm-edit" id="pmi-box" value="${escapeHtml(curBox)}" maxlength="100" autocomplete="off" spellcheck="false" placeholder="Mailbox (INBOX)">
+      <input class="pm-edit" id="pmi-port" value="${escapeHtml(String(curPort))}" maxlength="5" inputmode="numeric" autocomplete="off" spellcheck="false" placeholder="Port" title="Blank = 993" style="flex:0 0 64px">
+      <input class="pm-edit" id="pmi-box" value="${escapeHtml(curBox)}" maxlength="100" autocomplete="off" spellcheck="false" placeholder="Mailbox folder (INBOX)">
     </div>
-    <input class="pm-edit" id="pmi-pw" type="password" maxlength="512" autocomplete="new-password" placeholder="${hasMail?"App password (re-type to update; all blank = remove)":"App password"}">
-  </div>`;
-  const inputs=["#pmi-host","#pmi-user","#pmi-port","#pmi-box","#pmi-pw"].map(s=>nameEl.querySelector(s));
+    <input class="pm-edit" id="pmi-pw" type="password" maxlength="512" autocomplete="new-password" placeholder="${hasMail?"App password (re-type to update; all blank = remove)":"App password"}">`;
+  item.appendChild(form);
+  const inputs=["#pmi-host","#pmi-user","#pmi-port","#pmi-box","#pmi-pw"].map(s=>form.querySelector(s));
   inputs[0].focus();
   let settled=false;
   const finish=async(save)=>{
     if(settled) return; settled=true;
-    if(save){
-      const host=inputs[0].value.trim(), user=inputs[1].value.trim(),
-        portStr=inputs[2].value.trim(), box=inputs[3].value.trim(), pwVal=inputs[4].value;
-      if(!host && !user && !portStr && !box && !pwVal.trim()){
-        if(hasMail){
-          const r=await fetch(`/api/profiles/${pid}/imap`,{method:"POST",
-            headers:{"Content-Type":"application/json"},body:JSON.stringify({host:"",user:"","pass":""})});
-          if(!r.ok){ const d=await r.json().catch(()=>({})); toast(d.error||"Could not remove mailbox"); }
-          else toast("Mailbox removed");
-        }
-      } else if(!host || !user || !pwVal.trim()){
-        toast("Host, email and password are all required");
-      } else if(portStr && (!/^\d{1,5}$/.test(portStr) || +portStr<1 || +portStr>65535)){
-        toast("Port must be 1-65535");
-      } else {
-        const body={host,user,"pass":pwVal};
-        if(portStr) body.port=+portStr;
-        if(box) body.mailbox=box;
+    const done=()=>{ form.remove(); loadProfiles(); };
+    if(!save){ done(); return; }
+    const host=inputs[0].value.trim(), user=inputs[1].value.trim(),
+      portStr=inputs[2].value.trim(), box=inputs[3].value.trim(), pwVal=inputs[4].value;
+    if(!host && !user && !portStr && !box && !pwVal.trim()){
+      if(hasMail){
         const r=await fetch(`/api/profiles/${pid}/imap`,{method:"POST",
-          headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
-        if(!r.ok){ const d=await r.json().catch(()=>({})); toast(d.error||"Could not save mailbox"); }
-        else toast("Mailbox connected — parcels from it now flow to this board");
+          headers:{"Content-Type":"application/json"},body:JSON.stringify({host:"",user:"","pass":""})});
+        if(!r.ok){ const d=await r.json().catch(()=>({})); toast(d.error||"Could not remove mailbox"); }
+        else toast("Mailbox removed");
       }
+    } else if(!host || !user || !pwVal.trim()){
+      toast("Host, email and password are all required");
+    } else if(portStr && (!/^\d{1,5}$/.test(portStr) || +portStr<1 || +portStr>65535)){
+      toast("Port must be 1-65535");
+    } else {
+      const body={host,user,"pass":pwVal};
+      if(portStr) body.port=+portStr;
+      if(box) body.mailbox=box;
+      const r=await fetch(`/api/profiles/${pid}/imap`,{method:"POST",
+        headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+      if(!r.ok){ const d=await r.json().catch(()=>({})); toast(d.error||"Could not save mailbox"); }
+      else toast("Mailbox connected — parcels from it now flow to this board");
     }
-    loadProfiles();
+    done();
   };
   for(const input of inputs){
     input.addEventListener("keydown",e=>{

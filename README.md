@@ -67,7 +67,7 @@ Runs as a single container (Kubernetes, or any container host). SQLite is single
 | `TAKUHAI_LLM_BASE_URL` | OpenAI-compatible endpoint (e.g. a local vLLM) for AI email parsing + status fallback — optional |
 | `TAKUHAI_LLM_MODEL` | model name at that endpoint |
 | `TAKUHAI_ARCHIVE_HOURS` | hours after delivery to soft-archive (default 48) |
-| `IMAP_HOST` / `IMAP_PORT` / `IMAP_USER` / `IMAP_MAILBOX` / `IMAP_PASS` | mailbox for read-only email ingestion |
+| `TAKUHAI_SECRET_KEY` | 32 random bytes (hex or base64, e.g. `openssl rand -hex 32`) — AES-256-GCM key that seals mailbox passwords at rest. Unset = mail ingestion and mailbox setup are disabled while everything else keeps serving; malformed = the boot fails loudly. Mailbox *accounts* are runtime data — set per profile in the UI, never via env or git. |
 
 ## CLI
 
@@ -142,17 +142,35 @@ the instance on a trusted network.
 
 ### Per-member mailboxes
 
-A profile may also carry its own IMAP mailbox (`profiles.imap_host/port/user/pass`,
-set via the envelope action on a profile-menu row or
-`POST /api/profiles/<id>/imap {"host": "...", "port": 993, "user": "...", "pass": "..."}`;
-blank all = removed). Each polling pass fans out over the env mailbox
-(`IMAP_HOST/...`, attributed to the default profile) *and* every profile
-mailbox, each with its own `sync_state` checkpoint — shipping emails found in
-a member's mailbox create rows on **that member's** board. The password is
-write-only: it is stored as runtime data in SQLite, is never returned by any
-endpoint, and never enters git. Use a mailbox-provider *app password* with
-read-only IMAP access; like everything else here it assumes a trusted
-network, since the instance itself is unauthenticated.
+Mailboxes are runtime data, not deployment config: every account — including
+the instance owner's — lives on its profile row
+(`profiles.imap_host/port/user/password/mailbox`), set via the envelope
+action on a profile-menu row or
+`POST /api/profiles/<id>/imap {"host": "...", "port": 993, "user": "...", "pass": "...", "mailbox": "INBOX"}`
+(blank all = removed; `mailbox` is optional and defaults to `INBOX`). Each
+polling pass fans out over every profile mailbox with its own `sync_state`
+checkpoint — shipping emails found in a member's mailbox create rows on **that
+member's** board.
+
+Passwords are **sealed at rest** with AES-256-GCM using
+`TAKUHAI_SECRET_KEY` (stored as `gcm1:<base64>`; the key lives in your
+deployment Secret, never in the DB or git), so a copied database file carries
+no credential. The password is also write-only on the API: never returned by
+any endpoint. Without the key the server boots and serves everything except
+mail — polling stays off and the mailbox form refuses saves rather than
+storing plaintext. Changing the key makes existing mailboxes read as "needs
+re-entry"; the member simply types the app password again.
+
+Use a mailbox-provider *app password* with read-only IMAP access — it is
+revocable per member, which bounds the blast radius of the shared key. Like
+everything else here this assumes a trusted network, since the instance itself
+is unauthenticated.
+
+> **v0.15.8 migration note:** the old `IMAP_HOST/...` environment variables
+> are gone. On upgrade, set `TAKUHAI_SECRET_KEY` in your Secret; any mailbox
+> saved by an older build is retired at first boot (plaintext cannot be
+> re-sealed without the cleartext) and simply needs re-entering in the UI —
+> rotate the app password at the same moment.
 
 ## License
 

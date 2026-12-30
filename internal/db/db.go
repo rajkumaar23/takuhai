@@ -18,6 +18,7 @@ import (
 	_ "modernc.org/sqlite"
 
 	"github.com/rajkumaar23/takuhai/internal/carriers"
+	"github.com/rajkumaar23/takuhai/internal/secret"
 )
 
 // statusOrder ranks the delivery stages.
@@ -100,11 +101,14 @@ type Profile struct {
 	CDPURL *string `json:"cdp_url"`
 	// IMAPHost/IMAPUser, when set, add this profile's own mailbox to the
 	// polling fan-out; parcels discovered there are attributed to this
-	// profile. The password is write-only: stored in the DB, never listed.
-	IMAPHost  *string `json:"imap_host"`
-	IMAPUser  *string `json:"imap_user"`
-	IMAPSet   bool    `json:"imap_configured"`
-	Active    int     `json:"active"` // non-archived shipments
+	// profile. The password is encrypted at rest (internal/secret),
+	// write-only: never returned by any endpoint. IMAPSet is true only
+	// when the sealed password decrypts with the running key.
+	IMAPHost    *string `json:"imap_host"`
+	IMAPUser    *string `json:"imap_user"`
+	IMAPMailbox *string `json:"imap_mailbox"`
+	IMAPSet     bool    `json:"imap_configured"`
+	Active      int     `json:"active"` // non-archived shipments
 }
 
 // TrackingEvent is one scan-history row.
@@ -149,8 +153,19 @@ type TrackResult struct {
 	ETA    string // optional estimated delivery date; set only when known
 }
 
-// DB wraps the SQLite handle.
-type DB struct{ sql *sql.DB }
+// DB wraps the SQLite handle. mailKey seals profile mailbox passwords at
+// rest (internal/secret); it is installed once at startup via SetMailKey,
+// and mailbox features stay off while it is absent.
+type DB struct {
+	sql     *sql.DB
+	mailKey []byte
+}
+
+// SetMailKey installs the at-rest encryption key for mailbox credentials.
+func (d *DB) SetMailKey(key []byte) { d.mailKey = key }
+
+// MailKeyReady reports whether mailbox credentials can be sealed/opened.
+func (d *DB) MailKeyReady() bool { return len(d.mailKey) == secret.KeySize }
 
 // UTCNowISO returns the current UTC time as ...Z ISO-8601.
 func UTCNowISO() string {
@@ -274,7 +289,8 @@ CREATE TABLE IF NOT EXISTS profiles (
     imap_host TEXT,
     imap_port INTEGER,
     imap_user TEXT,
-    imap_pass TEXT
+    imap_pass TEXT,
+    imap_mailbox TEXT
 );
 `
 
@@ -321,6 +337,29 @@ func (d *DB) init() error {
 	_, _ = d.sql.Exec("ALTER TABLE profiles ADD COLUMN imap_port INTEGER")
 	_, _ = d.sql.Exec("ALTER TABLE profiles ADD COLUMN imap_user TEXT") // ignore if present
 	_, _ = d.sql.Exec("ALTER TABLE profiles ADD COLUMN imap_pass TEXT") // ignore if present
+	_, _ = d.sql.Exec("ALTER TABLE profiles ADD COLUMN imap_mailbox TEXT")
+	// Belt-and-braces: the ALTER loop swallows errors, so confirm the new
+	// column actually landed (a silently missing column once broke the
+	// profile_id rollout).
+	if _, err := d.sql.Exec("SELECT imap_mailbox FROM profiles"); err != nil {
+		return fmt.Errorf("profiles.imap_mailbox migration incomplete: %w", err)
+	}
+	// At-rest encryption landed: mailbox passwords are now AES-256-GCM
+	// sealed (internal/secret) with TAKUHAI_SECRET_KEY. Rows written by
+	// older builds carried plaintext, which cannot be sealed without the
+	// cleartext — retire those mailboxes wholesale so no plaintext
+	// credential survives in the file or its WAL. The member re-enters
+	// the mailbox in the UI (which is also the rotation step).
+	res, err := d.sql.Exec(`UPDATE profiles SET imap_host = NULL, imap_port = NULL,
+	    imap_user = NULL, imap_pass = NULL, imap_mailbox = NULL
+	    WHERE imap_pass IS NOT NULL AND imap_pass != '' AND imap_pass NOT LIKE 'gcm1:%'`)
+	if err != nil {
+		return fmt.Errorf("retire plaintext mailboxes: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		slog.Warn("db: retired plaintext mailbox credentials from an older build — "+
+			"re-enter the mailbox on those profiles", "profiles", n)
+	}
 	_, _ = d.sql.Exec("CREATE INDEX IF NOT EXISTS idx_shipments_order ON shipments(order_id)")
 	// One-time cleanup: older builds re-inserted scan history every poll
 	// because the UNIQUE(shipment_id, at, description) index treats NULL
@@ -1339,10 +1378,7 @@ func (d *DB) ProfileExists(id int64) bool {
 // ListProfiles returns every profile with its non-archived shipment count.
 func (d *DB) ListProfiles() ([]Profile, error) {
 	rows, err := d.sql.Query(`SELECT p.id, p.name, p.created_at, p.cdp_url,
-	        p.imap_host, p.imap_user,
-	        (p.imap_host IS NOT NULL AND p.imap_host != ''
-	            AND p.imap_user IS NOT NULL AND p.imap_user != ''
-	            AND p.imap_pass IS NOT NULL AND p.imap_pass != ''),
+	        p.imap_host, p.imap_user, p.imap_mailbox, p.imap_pass,
 	        (SELECT COUNT(*) FROM shipments s
 	            WHERE s.profile_id = p.id AND s.status != ?)
 	    FROM profiles p ORDER BY p.id`, archived)
@@ -1353,29 +1389,45 @@ func (d *DB) ListProfiles() ([]Profile, error) {
 	var out []Profile
 	for rows.Next() {
 		var p Profile
+		var pass *string
 		if err := rows.Scan(&p.ID, &p.Name, &p.CreatedAt, &p.CDPURL,
-			&p.IMAPHost, &p.IMAPUser, &p.IMAPSet, &p.Active); err != nil {
+			&p.IMAPHost, &p.IMAPUser, &p.IMAPMailbox, &pass, &p.Active); err != nil {
 			return nil, fmt.Errorf("scan profile: %w", err)
+		}
+		// "Configured" means usable: a sealed password that opens with
+		// the running key. A legacy or wrong-key row reads as needing
+		// re-entry instead of silently never polling.
+		if pass != nil && *pass != "" && d.MailKeyReady() {
+			if _, oErr := secret.Open(d.mailKey, *pass); oErr == nil {
+				p.IMAPSet = true
+			}
 		}
 		out = append(out, p)
 	}
 	return out, rows.Err()
 }
 
-// MailAccount is a profile's own mailbox for ingestion polling.
+// MailAccount is one profile's mailbox, ready to poll. Pass holds the
+// decrypted credential — callers outside this package must never log it.
 type MailAccount struct {
 	ProfileID int64
 	Host      string
 	Port      int
 	User      string
 	Pass      string
+	Mailbox   string
 }
 
-// ProfileMailAccounts returns the mailboxes configured on household
-// profiles (all three of host/user/pass set). The instance-wide env
-// mailbox is NOT included — the caller adds that separately.
+// ProfileMailAccounts returns the household profiles whose mailbox
+// credentials seal-open with the running key. Rows that fail to open
+// (wrong key) are skipped with a warn — the board surfaces them via the
+// imap_configured flag for re-entry. Returns nil while no key is set:
+// mailbox features stay off rather than touching unsealed rows.
 func (d *DB) ProfileMailAccounts() ([]MailAccount, error) {
-	rows, err := d.sql.Query(`SELECT id, imap_host, imap_port, imap_user, imap_pass
+	if !d.MailKeyReady() {
+		return nil, nil
+	}
+	rows, err := d.sql.Query(`SELECT id, imap_host, imap_port, imap_user, imap_pass, imap_mailbox
 	    FROM profiles
 	    WHERE imap_host IS NOT NULL AND imap_host != ''
 	      AND imap_user IS NOT NULL AND imap_user != ''
@@ -1388,49 +1440,69 @@ func (d *DB) ProfileMailAccounts() ([]MailAccount, error) {
 	for rows.Next() {
 		var a MailAccount
 		var port *int
-		if err := rows.Scan(&a.ProfileID, &a.Host, &port, &a.User, &a.Pass); err != nil {
+		var mailbox *string
+		if err := rows.Scan(&a.ProfileID, &a.Host, &port, &a.User, &a.Pass, &mailbox); err != nil {
 			return nil, fmt.Errorf("scan mail account: %w", err)
 		}
+		opened, oErr := secret.Open(d.mailKey, a.Pass)
+		if oErr != nil {
+			slog.Warn("mailbox: credential unreadable (wrong key or legacy row) — re-enter it in the UI",
+				"profile", a.ProfileID, "user", a.User, "err", oErr)
+			continue
+		}
+		a.Pass = opened
 		a.Port = 993
 		if port != nil && *port > 0 {
 			a.Port = *port
+		}
+		a.Mailbox = "INBOX"
+		if mailbox != nil && strings.TrimSpace(*mailbox) != "" {
+			a.Mailbox = strings.TrimSpace(*mailbox)
 		}
 		out = append(out, a)
 	}
 	return out, rows.Err()
 }
 
-// HasProfileMailAccounts reports whether any profile has mailbox creds.
+// HasProfileMailAccounts reports whether any profile mailbox is usable.
 func (d *DB) HasProfileMailAccounts() bool {
-	var n int
-	if err := d.sql.QueryRow(`SELECT COUNT(*) FROM profiles
-	    WHERE imap_host IS NOT NULL AND imap_host != ''
-	      AND imap_user IS NOT NULL AND imap_user != ''
-	      AND imap_pass IS NOT NULL AND imap_pass != ''`).Scan(&n); err != nil {
-		return false
-	}
-	return n > 0
+	list, err := d.ProfileMailAccounts()
+	return err == nil && len(list) > 0
 }
 
 // SetProfileIMAP stores (or clears, when host is blank) a profile's own
-// mailbox credentials. Empty port defaults to 993.
-func (d *DB) SetProfileIMAP(id int64, host string, port int, user, pass string) (bool, error) {
+// mailbox credentials. The password is sealed with the DB mail key before
+// it reaches disk, so the DB file alone never carries a credential; an
+// empty mailbox name defaults to INBOX.
+func (d *DB) SetProfileIMAP(id int64, host string, port int, user, pass, mailbox string) (bool, error) {
 	host = strings.TrimSpace(host)
 	user = strings.TrimSpace(user)
 	pass = strings.TrimSpace(pass)
+	mailbox = strings.TrimSpace(mailbox)
 	if err := d.sql.QueryRow("SELECT 1 FROM profiles WHERE id = ?", id).Scan(new(int)); err != nil {
 		return false, nil // profile not found
 	}
 	if host == "" && user == "" && pass == "" {
 		_, err := d.sql.Exec(`UPDATE profiles SET imap_host = NULL, imap_port = NULL,
-		    imap_user = NULL, imap_pass = NULL WHERE id = ?`, id)
+		    imap_user = NULL, imap_pass = NULL, imap_mailbox = NULL WHERE id = ?`, id)
 		return true, err
+	}
+	if !d.MailKeyReady() {
+		return false, errors.New("mailbox storage needs TAKUHAI_SECRET_KEY")
+	}
+	sealed, err := secret.Seal(d.mailKey, pass)
+	if err != nil {
+		return false, err
+	}
+	if mailbox == "" {
+		mailbox = "INBOX"
 	}
 	if port <= 0 || port > 65535 {
 		port = 993
 	}
-	_, err := d.sql.Exec(`UPDATE profiles SET imap_host = ?, imap_port = ?,
-	    imap_user = ?, imap_pass = ? WHERE id = ?`, host, port, user, pass, id)
+	_, err = d.sql.Exec(`UPDATE profiles SET imap_host = ?, imap_port = ?,
+	    imap_user = ?, imap_pass = ?, imap_mailbox = ? WHERE id = ?`,
+		host, port, user, sealed, mailbox, id)
 	return true, err
 }
 

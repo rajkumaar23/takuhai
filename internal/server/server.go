@@ -625,9 +625,10 @@ func (s *Server) setProfileBrowser(w http.ResponseWriter, r *http.Request) {
 
 // setProfileIMAP stores a household profile's own mailbox credentials so
 // its member's shipping emails are ingested and attributed to that
-// profile; blanks all three to remove the mailbox. The password is stored
-// as runtime data — write-only, never returned by any endpoint, never in
-// git.
+// profile; blanks all three to remove the mailbox. The password is
+// sealed at rest (internal/secret) with TAKUHAI_SECRET_KEY — write-only,
+// never returned by any endpoint, never in git. Saving needs the key;
+// clearing works without it.
 func (s *Server) setProfileIMAP(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(w, r)
 	if !ok {
@@ -638,18 +639,20 @@ func (s *Server) setProfileIMAP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var data struct {
-		Host string `json:"host"`
-		Port int    `json:"port"`
-		User string `json:"user"`
-		Pass string `json:"pass"`
+		Host    string `json:"host"`
+		Port    int    `json:"port"`
+		User    string `json:"user"`
+		Pass    string `json:"pass"`
+		Mailbox string `json:"mailbox"`
 	}
 	if err := json.Unmarshal(body, &data); err != nil {
 		writeErr(w, 400, "Invalid JSON body.")
 		return
 	}
 	host, user, pass := strings.TrimSpace(data.Host), strings.TrimSpace(data.User), data.Pass
+	mailbox := strings.TrimSpace(data.Mailbox)
 	if host == "" && user == "" && strings.TrimSpace(pass) == "" {
-		found, err := s.db.SetProfileIMAP(id, "", 0, "", "")
+		found, err := s.db.SetProfileIMAP(id, "", 0, "", "", "")
 		if err != nil {
 			writeErr(w, 500, err.Error())
 			return
@@ -669,11 +672,19 @@ func (s *Server) setProfileIMAP(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "Mailbox values too long.")
 		return
 	}
+	if len(mailbox) > 100 {
+		writeErr(w, 400, "Mailbox name too long.")
+		return
+	}
 	if data.Port < 0 || data.Port > 65535 {
 		writeErr(w, 400, "Port must be 1-65535.")
 		return
 	}
-	found, err := s.db.SetProfileIMAP(id, host, data.Port, user, pass)
+	if !s.db.MailKeyReady() {
+		writeErr(w, 503, "Mailbox setup needs TAKUHAI_SECRET_KEY (set it in the takuhai-secrets Secret).")
+		return
+	}
+	found, err := s.db.SetProfileIMAP(id, host, data.Port, user, pass, mailbox)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return

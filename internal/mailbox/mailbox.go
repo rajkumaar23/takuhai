@@ -63,37 +63,34 @@ func New(cfg *config.Config, d *db.DB) *Poller {
 	return p
 }
 
-// Account is one mailbox to poll. ProfileID 0 means the instance-wide
-// env config (IMAP_HOST/...); rows discovered from a profile's mailbox
-// are attributed to that profile.
+// Account is one mailbox to poll — always a household profile's own
+// mailbox (profiles table, sealed at rest); rows discovered there are
+// attributed to that profile.
 type Account struct {
 	Host      string
 	Port      int
 	User      string
 	Pass      string
+	Mailbox   string
 	ProfileID int64
-	Key       string // sync_state row ("default" or "profile:<id>")
+	Key       string // sync_state row ("profile:<id>")
 }
 
-// accounts lists the env mailbox plus every profile mailbox, in order.
+// accounts lists every profile mailbox whose sealed credential opens
+// with the running key.
 func (p *Poller) accounts() []Account {
 	var accs []Account
-	if p.cfg.IMAPConfigured() {
-		accs = append(accs, Account{
-			Host: p.cfg.IMAPHost, Port: p.cfg.IMAPPort,
-			User: p.cfg.IMAPUser, Pass: p.cfg.IMAPPass,
-			ProfileID: 0, Key: "default",
-		})
-	}
-	if list, err := p.db.ProfileMailAccounts(); err == nil {
-		for _, a := range list {
-			accs = append(accs, Account{
-				Host: a.Host, Port: a.Port, User: a.User, Pass: a.Pass,
-				ProfileID: a.ProfileID, Key: fmt.Sprintf("profile:%d", a.ProfileID),
-			})
-		}
-	} else {
+	list, err := p.db.ProfileMailAccounts()
+	if err != nil {
 		slog.Warn("poll: profile mail accounts read failed", "err", err)
+		return accs
+	}
+	for _, a := range list {
+		accs = append(accs, Account{
+			Host: a.Host, Port: a.Port, User: a.User, Pass: a.Pass,
+			Mailbox: a.Mailbox, ProfileID: a.ProfileID,
+			Key: fmt.Sprintf("profile:%d", a.ProfileID),
+		})
 	}
 	return accs
 }
@@ -151,7 +148,11 @@ func (p *Poller) pollAccount(acc Account) Stats {
 		p.recordError(acc.Key, stats.Err)
 		return stats
 	}
-	if _, err := c.Select(p.cfg.IMAPMailbox, true); err != nil {
+	box := acc.Mailbox
+	if box == "" {
+		box = "INBOX"
+	}
+	if _, err := c.Select(box, true); err != nil {
 		stats.Err = fmt.Sprintf("select: %v", err)
 		p.recordError(acc.Key, stats.Err)
 		return stats
@@ -440,7 +441,11 @@ func (p *Poller) backfillAccount(acc Account, since time.Time) Stats {
 		stats.Err = fmt.Sprintf("login: %v", err)
 		return stats
 	}
-	if _, err := c.Select(p.cfg.IMAPMailbox, true); err != nil {
+	box := acc.Mailbox
+	if box == "" {
+		box = "INBOX"
+	}
+	if _, err := c.Select(box, true); err != nil {
 		stats.Err = fmt.Sprintf("select: %v", err)
 		return stats
 	}

@@ -1176,32 +1176,45 @@ function startProfileMail(pid){
   const p=profileById(pid);
   const curHost=p&&p.imap_host?p.imap_host:"";
   const curUser=p&&p.imap_user?p.imap_user:"";
+  const curPort=p&&p.imap_port?p.imap_port:"";
+  const curBox=p&&p.imap_mailbox?p.imap_mailbox:"";
+  const hasMail=!!(p&&(p.imap_configured||p.imap_host));
   nameEl.innerHTML=`<div class="pm-mail">
     <input class="pm-edit" id="pmi-host" value="${escapeHtml(curHost)}" maxlength="253" autocomplete="off" spellcheck="false" placeholder="IMAP host (imap.example.com)">
     <input class="pm-edit" id="pmi-user" value="${escapeHtml(curUser)}" maxlength="254" autocomplete="off" spellcheck="false" placeholder="Mailbox email">
-    <input class="pm-edit" id="pmi-pass" type="password" maxlength="512" autocomplete="new-password" placeholder="${p&&p.imap_configured?"App password (re-type to update; all blank = remove)":"App password"}">
+    <div style="display:flex;gap:6px">
+      <input class="pm-edit" id="pmi-port" value="${escapeHtml(String(curPort))}" maxlength="5" inputmode="numeric" autocomplete="off" spellcheck="false" placeholder="Port (993)" style="flex:0 0 84px">
+      <input class="pm-edit" id="pmi-box" value="${escapeHtml(curBox)}" maxlength="100" autocomplete="off" spellcheck="false" placeholder="Mailbox (INBOX)">
+    </div>
+    <input class="pm-edit" id="pmi-pw" type="password" maxlength="512" autocomplete="new-password" placeholder="${hasMail?"App password (re-type to update; all blank = remove)":"App password"}">
   </div>`;
-  const inputs=["#pmi-host","#pmi-user","#pmi-pass"].map(s=>nameEl.querySelector(s));
+  const inputs=["#pmi-host","#pmi-user","#pmi-port","#pmi-box","#pmi-pw"].map(s=>nameEl.querySelector(s));
   inputs[0].focus();
   let settled=false;
   const finish=async(save)=>{
     if(settled) return; settled=true;
     if(save){
-      const host=inputs[0].value.trim(), user=inputs[1].value.trim(), pass=inputs[2].value;
-      if(!host && !user && !pass.trim()){
-        if(p && p.imap_configured){
+      const host=inputs[0].value.trim(), user=inputs[1].value.trim(),
+        portStr=inputs[2].value.trim(), box=inputs[3].value.trim(), pwVal=inputs[4].value;
+      if(!host && !user && !portStr && !box && !pwVal.trim()){
+        if(hasMail){
           const r=await fetch(`/api/profiles/${pid}/imap`,{method:"POST",
-            headers:{"Content-Type":"application/json"},body:JSON.stringify({host:"",user:"",pass:""})});
+            headers:{"Content-Type":"application/json"},body:JSON.stringify({host:"",user:"","pass":""})});
           if(!r.ok){ const d=await r.json().catch(()=>({})); toast(d.error||"Could not remove mailbox"); }
           else toast("Mailbox removed");
         }
-      } else if(!host || !user || !pass.trim()){
+      } else if(!host || !user || !pwVal.trim()){
         toast("Host, email and password are all required");
+      } else if(portStr && (!/^\d{1,5}$/.test(portStr) || +portStr<1 || +portStr>65535)){
+        toast("Port must be 1-65535");
       } else {
+        const body={host,user,"pass":pwVal};
+        if(portStr) body.port=+portStr;
+        if(box) body.mailbox=box;
         const r=await fetch(`/api/profiles/${pid}/imap`,{method:"POST",
-          headers:{"Content-Type":"application/json"},body:JSON.stringify({host,user,pass})});
+          headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
         if(!r.ok){ const d=await r.json().catch(()=>({})); toast(d.error||"Could not save mailbox"); }
-        else toast("Mailbox connected — her parcels now flow to her board");
+        else toast("Mailbox connected — parcels from it now flow to this board");
       }
     }
     loadProfiles();

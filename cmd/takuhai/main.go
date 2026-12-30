@@ -59,6 +59,7 @@ func openDB(cfg *config.Config) *db.DB {
 		slog.Error("open database", "err", err)
 		os.Exit(1)
 	}
+	d.SetMailKey(cfg.MailKey)
 	return d
 }
 
@@ -86,6 +87,18 @@ func serve(cfg *config.Config) {
 	}
 	cfg.LLMModel = m
 
+	// Mail-key gate (LLM-gate style): a malformed key is a fatal boot
+	// error; an absent key disables mailbox features loudly rather than
+	// ever storing a credential in the clear.
+	if cfg.MailKeyError != "" {
+		slog.Error("takuhai: mail key check failed", "err", cfg.MailKeyError)
+		os.Exit(1)
+	}
+	if !cfg.MailKeyConfigured() {
+		slog.Warn("TAKUHAI_SECRET_KEY unset — mailbox ingestion and mailbox setup are " +
+			"disabled; set it (32 random bytes, hex or base64) in the takuhai-secrets Secret")
+	}
+
 	d := openDB(cfg)
 	defer d.Close()
 
@@ -106,7 +119,7 @@ func serve(cfg *config.Config) {
 	// is empty, re-scan the whole lookback window in the background so the
 	// first reconcile has history to work with. Idempotent — skipped once
 	// any order exists.
-	if cfg.IMAPConfigured() {
+	if d.HasProfileMailAccounts() {
 		go func() {
 			defer func() {
 				if r := recover(); r != nil {
@@ -130,9 +143,9 @@ func serve(cfg *config.Config) {
 		}()
 	}
 
-	if !cfg.IMAPConfigured() && !d.HasProfileMailAccounts() {
-		slog.Warn("IMAP not configured (no env mailbox and no profile " +
-			"mailboxes) — UI will serve but no ingestion will happen")
+	if !d.HasProfileMailAccounts() {
+		slog.Warn("no usable mailboxes (none configured, or TAKUHAI_SECRET_KEY " +
+			"missing) — UI will serve but no ingestion will happen")
 	}
 
 	sigCh := make(chan os.Signal, 1)
@@ -187,7 +200,7 @@ func worker(cfg *config.Config, d *db.DB, poller *mailbox.Poller,
 				}
 			}()
 			now := time.Now()
-			if (cfg.IMAPConfigured() || d.HasProfileMailAccounts()) &&
+			if d.HasProfileMailAccounts() &&
 				(triggered || now.Sub(lastPoll) >= time.Duration(cfg.PollMinutes)*time.Minute) {
 				stats := poller.PollOnce()
 				lastPoll = time.Now()
@@ -316,8 +329,8 @@ func backfillOrders(cfg *config.Config, args []string) {
 	}
 	d := openDB(cfg)
 	defer d.Close()
-	if !cfg.IMAPConfigured() && !d.HasProfileMailAccounts() {
-		fmt.Fprintln(os.Stderr, "backfill-orders: no mailbox configured (env or profile)")
+	if !d.HasProfileMailAccounts() {
+		fmt.Fprintln(os.Stderr, "backfill-orders: no usable mailbox (check profile mailboxes + TAKUHAI_SECRET_KEY)")
 		os.Exit(2)
 	}
 	since := time.Now().UTC().AddDate(0, 0, -days)
@@ -334,14 +347,23 @@ func backfillOrders(cfg *config.Config, args []string) {
 func status(cfg *config.Config) {
 	d := openDB(cfg)
 	defer d.Close()
-	state, _ := d.GetSyncState("default")
 	fmt.Printf("config: %+v\n", cfg.SafeDict())
-	if state.LastSyncDate == nil {
-		fmt.Println("sync: (never polled)")
-	} else {
-		fmt.Printf("sync: last_sync=%s last_poll=%s err=%v scanned=%d found=%d\n",
-			deref(state.LastSyncDate), deref(state.LastPollAt), deref(state.LastPollError),
-			state.EmailsScanned, state.ShipmentsFound)
+	accounts, err := d.ProfileMailAccounts()
+	if err != nil {
+		fmt.Printf("mailboxes: %v\n", err)
+	}
+	if len(accounts) == 0 {
+		fmt.Println("sync: (no usable mailboxes)")
+	}
+	for _, a := range accounts {
+		state, _ := d.GetSyncState(fmt.Sprintf("profile:%d", a.ProfileID))
+		if state.LastSyncDate == nil {
+			fmt.Printf("sync profile:%d (%s): (never polled)\n", a.ProfileID, a.User)
+			continue
+		}
+		fmt.Printf("sync profile:%d (%s): last_sync=%s last_poll=%s err=%v scanned=%d found=%d\n",
+			a.ProfileID, a.User, deref(state.LastSyncDate), deref(state.LastPollAt),
+			deref(state.LastPollError), state.EmailsScanned, state.ShipmentsFound)
 	}
 	shipments, _ := d.ListShipments(0)
 	counts := map[string]int{}

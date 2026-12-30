@@ -6,9 +6,13 @@
 package config
 
 import (
+	"encoding/base64"
+	"encoding/hex"
 	"os"
 	"strconv"
 	"strings"
+
+	"github.com/rajkumaar23/takuhai/internal/secret"
 )
 
 // Config is the fully-resolved application configuration.
@@ -17,12 +21,13 @@ type Config struct {
 	Host   string
 	Port   int
 
-	// IMAP ingestion (read-only mailbox polling).
-	IMAPHost     string
-	IMAPPort     int
-	IMAPUser     string
-	IMAPPass     string
-	IMAPMailbox  string
+	// Mailbox polling (read-only ingestion). Accounts live in the
+	// profiles table; MailKey seals their passwords at rest. MailKey is
+	// 32 bytes decoded from TAKUHAI_SECRET_KEY (hex or base64); nil
+	// disables mailbox features entirely, and MailKeyError carries a
+	// fatal parse failure the caller must fail the boot on.
+	MailKey      []byte
+	MailKeyError string
 	PollMinutes  int
 	LookbackDays int
 	ArchiveHours int
@@ -50,15 +55,10 @@ type Config struct {
 
 // Load reads the configuration from the environment.
 func Load() *Config {
-	return &Config{
+	c := &Config{
 		DBPath:            env("TAKUHAI_DB", "/data/takuhai.db"),
 		Host:              env("TAKUHAI_HOST", "0.0.0.0"),
 		Port:              envInt("TAKUHAI_PORT", 8080),
-		IMAPHost:          env("IMAP_HOST", ""),
-		IMAPPort:          envInt("IMAP_PORT", 993),
-		IMAPUser:          env("IMAP_USER", ""),
-		IMAPPass:          env("IMAP_PASS", ""),
-		IMAPMailbox:       env("IMAP_MAILBOX", "INBOX"),
 		PollMinutes:       envInt("POLL_MINUTES", 5),
 		LookbackDays:      envInt("LOOKBACK_DAYS", 30),
 		ArchiveHours:      envInt("TAKUHAI_ARCHIVE_HOURS", 48),
@@ -77,6 +77,26 @@ func Load() *Config {
 		LLMModel:          env("TAKUHAI_LLM_MODEL", ""),
 		LLMKey:            env("TAKUHAI_LLM_KEY", ""),
 	}
+	c.MailKey, c.MailKeyError = parseMailKey()
+	return c
+}
+
+// parseMailKey decodes TAKUHAI_SECRET_KEY — 32 random bytes as hex (64
+// chars) or base64. Unset returns (nil, ""): mailbox features stay off.
+// A set-but-malformed key returns an error the caller must fail the boot
+// on — never fall back to storing credentials in the clear.
+func parseMailKey() ([]byte, string) {
+	raw := strings.TrimSpace(os.Getenv("TAKUHAI_SECRET_KEY"))
+	if raw == "" {
+		return nil, ""
+	}
+	if b, err := hex.DecodeString(raw); err == nil && len(b) == secret.KeySize {
+		return b, ""
+	}
+	if b, err := base64.StdEncoding.DecodeString(raw); err == nil && len(b) == secret.KeySize {
+		return b, ""
+	}
+	return nil, "TAKUHAI_SECRET_KEY must decode (hex or base64) to exactly 32 bytes"
 }
 
 // LLMConfigured reports whether AI email parsing is enabled.
@@ -84,10 +104,10 @@ func (c *Config) LLMConfigured() bool {
 	return c.LLMBaseURL != "" && c.LLMModel != ""
 }
 
-// IMAPConfigured reports whether mailbox ingestion can run.
-func (c *Config) IMAPConfigured() bool {
-	return c.IMAPHost != "" && c.IMAPUser != "" && c.IMAPPass != ""
-}
+// MailKeyConfigured reports whether the at-rest mailbox encryption key is
+// loaded. Mailbox features (polling + mailbox setup) stay disabled without
+// it — credentials are never stored unsealed.
+func (c *Config) MailKeyConfigured() bool { return len(c.MailKey) == secret.KeySize }
 
 // SafeDict is the config subset safe to expose via the API/UI (no secrets).
 func (c *Config) SafeDict() map[string]any {
@@ -105,13 +125,10 @@ func (c *Config) SafeDict() map[string]any {
 	// always available (mirrors ProvidersFor).
 	providers = append(providers, "ontrac")
 	return map[string]any{
-		"imap_host":       c.IMAPHost,
-		"imap_user":       c.IMAPUser,
-		"imap_mailbox":    c.IMAPMailbox,
-		"imap_configured": c.IMAPConfigured(),
-		"poll_minutes":    c.PollMinutes,
-		"lookback_days":   c.LookbackDays,
-		"archive_hours":   c.ArchiveHours,
+		"mail_key_configured": c.MailKeyConfigured(),
+		"poll_minutes":        c.PollMinutes,
+		"lookback_days":       c.LookbackDays,
+		"archive_hours":       c.ArchiveHours,
 		"tracking": map[string]any{
 			"enabled":      c.TrackEnabled,
 			"poll_minutes": c.TrackPollMinutes,

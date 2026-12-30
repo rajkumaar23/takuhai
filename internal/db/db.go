@@ -105,6 +105,7 @@ type Profile struct {
 	// write-only: never returned by any endpoint. IMAPSet is true only
 	// when the sealed password decrypts with the running key.
 	IMAPHost    *string `json:"imap_host"`
+	IMAPPort    *int    `json:"imap_port"`
 	IMAPUser    *string `json:"imap_user"`
 	IMAPMailbox *string `json:"imap_mailbox"`
 	IMAPSet     bool    `json:"imap_configured"`
@@ -1378,7 +1379,7 @@ func (d *DB) ProfileExists(id int64) bool {
 // ListProfiles returns every profile with its non-archived shipment count.
 func (d *DB) ListProfiles() ([]Profile, error) {
 	rows, err := d.sql.Query(`SELECT p.id, p.name, p.created_at, p.cdp_url,
-	        p.imap_host, p.imap_user, p.imap_mailbox, p.imap_pass,
+	        p.imap_host, p.imap_port, p.imap_user, p.imap_mailbox, p.imap_pass,
 	        (SELECT COUNT(*) FROM shipments s
 	            WHERE s.profile_id = p.id AND s.status != ?)
 	    FROM profiles p ORDER BY p.id`, archived)
@@ -1391,7 +1392,7 @@ func (d *DB) ListProfiles() ([]Profile, error) {
 		var p Profile
 		var pass *string
 		if err := rows.Scan(&p.ID, &p.Name, &p.CreatedAt, &p.CDPURL,
-			&p.IMAPHost, &p.IMAPUser, &p.IMAPMailbox, &pass, &p.Active); err != nil {
+			&p.IMAPHost, &p.IMAPPort, &p.IMAPUser, &p.IMAPMailbox, &pass, &p.Active); err != nil {
 			return nil, fmt.Errorf("scan profile: %w", err)
 		}
 		// "Configured" means usable: a sealed password that opens with

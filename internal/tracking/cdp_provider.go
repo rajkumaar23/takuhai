@@ -326,6 +326,15 @@ func (p *cdpProvider) fetchOne(tn, u string) (TrackingResult, error) {
 	}
 	defer sess.Close() // the tab stays open for the next fetch
 
+	// Blank the shared persistent tab before navigating: until the new
+	// navigation commits, innerText still reports the PREVIOUS fetch's
+	// document, and its text (for example a leftover "can't find" state
+	// from an earlier tracking number) must never decide this fetch's
+	// outcome — trusting it aborted fetches whose real page rendered fine.
+	bctx, bc := context.WithTimeout(ctx, 15*time.Second)
+	_, _ = sess.Command(bctx, "Page.navigate", map[string]any{"url": "about:blank"})
+	bc()
+
 	nctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	_, _ = sess.Command(nctx, "Page.navigate", map[string]any{"url": trackURL})
 	cancel()
@@ -333,12 +342,21 @@ func (p *cdpProvider) fetchOne(tn, u string) (TrackingResult, error) {
 	var summary pageSummary
 	var summaryOK bool
 	sawRendered := false
+	committed := false // the new document has replaced the blanked page
 	for i := 0; i < 12; i++ { // up to ~36s for the SPA to render
 		time.Sleep(3 * time.Second)
 		ectx, ec := context.WithTimeout(ctx, 10*time.Second)
 		txt := fmt.Sprint(mustEval(sess, ectx, innerTextJS))
 		href := fmt.Sprint(mustEval(sess, ectx, "location.href"))
 		ec()
+		if !committed {
+			// Still on the blank page (no text yet, or its URL): the new
+			// document has not started rendering.
+			if href == "about:blank" || strings.TrimSpace(txt) == "" {
+				continue
+			}
+			committed = true
+		}
 		if p.profile.failed(txt, href) {
 			return TrackingResult{}, fmt.Errorf("%s: page reports not-found/error", p.profile.name)
 		}

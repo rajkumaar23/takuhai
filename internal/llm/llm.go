@@ -68,7 +68,7 @@ Field rules:
 - shipping: true only when the email is about a physical parcel a carrier moves (UPS, FedEx, USPS, DHL, OnTrac, Amazon Logistics). Bank alerts, payment confirmations, newsletters, promos, loyalty/points mail, food delivery, locker access codes, and DIGESTS aggregating several packages: false.
 - order: true for a retailer's mail about a purchase order — confirmation, shipping notice, delivery notice, refund or cancellation — even without a tracking number. Carrier mails: order is false.
 - tracking_number: copy EXACTLY as printed in the email (body text or tracking URLs). NEVER invent, extend, or complete a number. Empty string when the email has none.
-- carrier: fedex | ups | usps | dhl | ontrac | amazon | unknown — the carrier moving the parcel, or unknown.
+- carrier: fedex | ups | usps | dhl | ontrac | amazon | unknown — the carrier moving the parcel, or unknown. When the mail names no carrier, infer from the tracking number's shape: 1Z followed by 16 alphanumerics = ups; 9 followed by 19-25 digits = usps; TBA followed by 12 digits = amazon; 12 digits starting with 55 (FedEx Home Delivery) or 15 digits = fedex; roughly 15 mixed alphanumerics = ontrac. Anything ambiguous: unknown.
 - title: a short item name when the email states one (product name); empty otherwise. Never reuse the subject's generic phrasing.
 - order_ref: the retailer's order number exactly as printed; empty when none.
 - status: one of shipped | in_transit | out_for_delivery | delivered | confirmed | refunded | canceled — or empty when not stated. Judge the CURRENT state from the latest information in the mail.

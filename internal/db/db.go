@@ -1083,6 +1083,42 @@ func (d *DB) GetSyncState(account string) (SyncState, error) {
 	return s, err
 }
 
+// MailSyncSummary merges the per-mailbox sync rows (account keys
+// "profile:<id>", written by the poller) into the single block the UI
+// shows: newest date and poll time, the latest poll's error, cumulative
+// counters. Legacy rows under other keys (e.g. the pre-profiles "default")
+// are excluded so stale pre-upgrade values never surface.
+func (d *DB) MailSyncSummary() (SyncState, error) {
+	rows, err := d.sql.Query(
+		"SELECT account, last_sync_date, last_poll_at, last_poll_error, emails_scanned, shipments_found " +
+			"FROM sync_state WHERE account LIKE 'profile:%' ORDER BY account")
+	if err != nil {
+		return SyncState{}, err
+	}
+	defer rows.Close()
+	sum := SyncState{Account: "mail"}
+	latestPoll := ""
+	for rows.Next() {
+		var s SyncState
+		if err := rows.Scan(&s.Account, &s.LastSyncDate, &s.LastPollAt, &s.LastPollError,
+			&s.EmailsScanned, &s.ShipmentsFound); err != nil {
+			return SyncState{}, err
+		}
+		if s.LastSyncDate != nil && (sum.LastSyncDate == nil || *s.LastSyncDate > *sum.LastSyncDate) {
+			v := *s.LastSyncDate
+			sum.LastSyncDate = &v
+		}
+		if s.LastPollAt != nil && *s.LastPollAt > latestPoll {
+			latestPoll = *s.LastPollAt
+			pa := *s.LastPollAt
+			sum.LastPollAt, sum.LastPollError = &pa, s.LastPollError
+		}
+		sum.EmailsScanned += s.EmailsScanned
+		sum.ShipmentsFound += s.ShipmentsFound
+	}
+	return sum, rows.Err()
+}
+
 var syncColumns = map[string]bool{
 	"last_sync_date": true, "last_poll_at": true, "last_poll_error": true,
 	"emails_scanned": true, "shipments_found": true,

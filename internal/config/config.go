@@ -54,7 +54,8 @@ type Config struct {
 	LLMKey     string
 	// LLMDeadline caps one chat/completions call. The local inference
 	// server queues behind other users; short clips kill thinking-model
-	// runs and lose the verdict to regex fallback.
+	// runs and lose the verdict to regex fallback. Slow shared GPUs
+	// legitimately need tens of minutes per queued run.
 	LLMDeadline time.Duration
 }
 
@@ -81,7 +82,7 @@ func Load() *Config {
 		LLMBaseURL:        env("TAKUHAI_LLM_BASE_URL", ""),
 		LLMModel:          env("TAKUHAI_LLM_MODEL", ""),
 		LLMKey:            env("TAKUHAI_LLM_KEY", ""),
-		LLMDeadline:       time.Duration(envInt("TAKUHAI_LLM_DEADLINE", 180)) * time.Second,
+		LLMDeadline:       time.Duration(envInt("TAKUHAI_LLM_DEADLINE", 900)) * time.Second,
 	}
 	c.MailKey, c.MailKeyError = parseMailKey()
 	return c

@@ -132,7 +132,7 @@ func (s *Server) listShipments(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	state, err := s.db.GetSyncState("default")
+	state, err := s.db.MailSyncSummary()
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -291,7 +291,7 @@ func (s *Server) addShipment(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
-	state, err := s.db.GetSyncState("default")
+	state, err := s.db.MailSyncSummary()
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return

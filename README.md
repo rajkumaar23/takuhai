@@ -66,7 +66,7 @@ Runs as a single container (Kubernetes, or any container host). SQLite is single
 | `TRACK_POLL_MINUTES` | carrier-tracking cadence (default 30) |
 | `TAKUHAI_LLM_BASE_URL` | OpenAI-compatible endpoint (e.g. a local vLLM) for AI email parsing + status fallback — optional |
 | `TAKUHAI_LLM_MODEL` | model name at that endpoint |
-| `TAKUHAI_LLM_DEADLINE` | per-request timeout in seconds for each LLM call (default 180) — raise it when the inference server is shared or runs thinking models behind a queue |
+| `TAKUHAI_LLM_DEADLINE` | per-request timeout in seconds for each LLM call (default 900) — local inference on a shared or slow GPU queues thinking-model runs for minutes; raise this rather than lowering quality, calls simply wait |
 | `LOOKBACK_DAYS` | mail lookback used until an account completes its first successful poll (default 30); afterwards each pass resumes from the account watermark |
 | `TAKUHAI_ARCHIVE_HOURS` | hours after delivery to soft-archive (default 48) |
 | `TAKUHAI_SECRET_KEY` | 32 random bytes (hex or base64, e.g. `openssl rand -hex 32`) — AES-256-GCM key that seals mailbox passwords at rest. Unset = mail ingestion and mailbox setup are disabled while everything else keeps serving; malformed = the boot fails loudly. Mailbox *accounts* are runtime data — set per profile in the UI, never via env or git. |

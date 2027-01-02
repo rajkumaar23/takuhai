@@ -285,7 +285,7 @@ func (p *amazonProvider) discover(orderID string, walk parcelWalk, profileID int
 		res := refineStatus(walk.byTBA[tba], p.lm, db.TrackingCandidate{
 			Carrier:        "amazon",
 			TrackingNumber: tba,
-		})
+		}, p.cfg.LLMDeadline)
 		sid, msg, err := p.d.AddShipmentDiscovered("amazon", tba, orderID, res.ETA, profileID)
 		if err != nil {
 			slog.Warn("amazon: discovered parcel insert failed", "tn", tba, "err", err)

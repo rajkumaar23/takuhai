@@ -50,7 +50,7 @@ func (c *Client) getModel() string {
 // New builds a Client. baseURL looks like "http://host:8000/v1".
 func New(baseURL, model, key string, deadline time.Duration) *Client {
 	if deadline < 10*time.Second {
-		deadline = 180 * time.Second // thinking-model runs on a loaded GPU
+		deadline = 15 * time.Minute // thinking-model runs on a loaded GPU
 	}
 	return &Client{
 		baseURL: strings.TrimRight(baseURL, "/"),
@@ -317,7 +317,7 @@ func resolveSingleModel(baseURL, key string) (string, error) {
 	if key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := &http.Client{Timeout: 60 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("cannot reach the LLM endpoint at %s: %w", base, err)

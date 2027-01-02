@@ -74,7 +74,7 @@ func PollTracking(d *db.DB, cfg *config.Config, providers map[string]Provider) P
 				continue
 			}
 			stats.Checked++
-			res = refineStatus(res, llmClient, item)
+			res = refineStatus(res, llmClient, item, cfg.LLMDeadline)
 			changed, err := d.ApplyTracking(item.ID, res, item.Status)
 			if err != nil {
 				slog.Warn("apply tracking failed", "tn", item.TrackingNumber, "err", err)
@@ -137,12 +137,15 @@ func fetchByProfile(prov Provider, items []db.TrackingCandidate,
 // model is the only authority: it sees the newest-first scans and the page
 // detail and answers the whole question. When the model is unavailable the
 // status does not move — a stale correct status beats a keyword guess.
-func refineStatus(res TrackingResult, llmClient *llm.Client, item db.TrackingCandidate) TrackingResult {
+// The classification budget is the caller's configured per-request LLM
+// deadline, the same one the HTTP client enforces — a shorter local
+// timeout would only cut off calls the client still permits.
+func refineStatus(res TrackingResult, llmClient *llm.Client, item db.TrackingCandidate, deadline time.Duration) TrackingResult {
 	res.Status = ""
 	if llmClient == nil || (len(res.Events) == 0 && res.Detail == "") {
 		return res
 	}
-	lctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	lctx, cancel := context.WithTimeout(context.Background(), deadline)
 	defer cancel()
 	status, eta := llmClient.ClassifyTracking(lctx, item.Carrier, res.Detail, scanLines(res.Events))
 	res.Status = status

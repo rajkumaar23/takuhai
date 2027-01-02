@@ -246,7 +246,7 @@ func (s *aliExpressSweeper) applyParcel(orderRef string,
 	}, s.lm, db.TrackingCandidate{
 		Carrier:        "aliexpress",
 		TrackingNumber: parcel.TrackingNumber,
-	})
+	}, s.cfg.LLMDeadline)
 	var sid int64
 	var curStatus string
 	if existing != nil {
